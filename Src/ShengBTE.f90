@@ -45,6 +45,9 @@ program ShengBTE
   use gruneisen
   use integrals
   use omp_lib
+#ifdef USE_RUST_VP
+  use rust_vp, only: rust_vp_init
+#endif
   implicit none
 
   include "mpif.h"
@@ -696,6 +699,12 @@ program ShengBTE
 
   ! Load the 3rd-IFCs from FORCE_CONSTANTS_3RD.
   call read3fc(Ntri,Phi,R_j,R_k,Index_i,Index_j,Index_k)
+
+#ifdef USE_RUST_VP
+  ! Build the pre-aggregated context for the Rust Vp_plus/Vp_minus kernels.
+  call rust_vp_init(Ntri,natoms,Nbands,nptk,Phi,R_j,R_k,&
+       Index_i,Index_j,Index_k,masses,types)
+#endif
 
   ! Load the 4th-IFCs from FORCE_CONSTANTS_4TH.
   if (four_phonon) then

@@ -15,6 +15,9 @@ module processes
    use data
    use config
    use omp_lib
+#ifdef USE_RUST_VP
+   use rust_vp, only: rust_vp_plus, rust_vp_minus, rust_vp_batch_plus, rust_vp_batch_minus
+#endif
    implicit none
  
    real(kind=8),parameter :: hbarp=hbar*1e22
@@ -52,6 +55,12 @@ module processes
      complex(kind=8) :: prefactor
      complex(kind=8) :: Vp0
 
+
+#ifdef USE_RUST_VP
+     Vp_plus = rust_vp_plus(i,j,k,q,qprime,qdprime,&
+          realqprime,realqdprime,eigenvect)
+     return
+#endif
 
      Vp_plus=0.d0
      
@@ -111,6 +120,12 @@ module processes
      complex(kind=8) :: prefactor
      complex(kind=8) :: Vp0
  
+#ifdef USE_RUST_VP
+     Vp_minus = rust_vp_minus(i,j,k,q,qprime,qdprime,&
+          realqprime,realqdprime,eigenvect)
+     return
+#endif
+
      Vp_minus=0.d0
  
      do ll=1,Ntri
@@ -380,6 +395,10 @@ module processes
      real(kind=8) :: realqprime(3),realqdprime(3)
      real(kind=8) :: WP3
      complex(kind=8) :: Vp
+#ifdef USE_RUST_VP
+     integer(kind=4),allocatable :: ijkb(:,:),qqqb(:,:)
+     real(kind=8),allocatable :: rqpb(:,:),rqdb(:,:),vout(:,:)
+#endif
  
      do ii=0,Ngrid(1)-1        ! G1 direction
         do jj=0,Ngrid(2)-1     ! G2 direction
@@ -394,6 +413,57 @@ module processes
      ll=int((mm-1)/Nbands)+1
      q=IJK(:,list(ll))
      omega=energy(list(ll),i)
+#ifdef USE_RUST_VP
+     if(omega.ne.0) then
+        allocate(ijkb(3,max(1,N_plus)),qqqb(3,max(1,N_plus)), &
+             rqpb(3,max(1,N_plus)),rqdb(3,max(1,N_plus)),vout(2,max(1,N_plus)))
+        do j=1,Nbands
+           do ii=1,nptk
+              qprime=IJK(:,ii)
+              realqprime=matmul(rlattvec,qprime/dble(ngrid))
+              omegap=energy(ii,j)
+              fBEprime=1.d0/(exp(hbar*omegap/Kb/T)-1.D0)
+              do k=1,Nbands
+                 qdprime=q+qprime
+                 qdprime=modulo(qdprime,Ngrid)
+                 realqdprime=matmul(rlattvec,qdprime/dble(ngrid))
+                 ss=Index_N(qdprime(1),qdprime(2),qdprime(3))
+                 omegadp=energy(ss,k)
+                 if ((omegap.ne.0).and.(omegadp.ne.0)) then
+                    sigma=scalebroad*base_sigma(&
+                         velocity(ii,j,:)-velocity(ss,k,:))
+                    if(abs(omega+omegap-omegadp).le.(2.d0*sigma)) then
+                       N_plus_count=N_plus_count+1
+                       Indof2ndPhonon_plus(N_plus_count)=(ii-1)*Nbands+j
+                       Indof3rdPhonon_plus(N_plus_count)=(ss-1)*Nbands+k
+                       fBEdprime=1.d0/(exp(hbar*omegadp/Kb/T)-1.D0)
+                       WP3=(fBEprime-fBEdprime)*&
+                            exp(-(omega+omegap-omegadp)**2/(sigma**2))/sigma/sqrt(Pi)/&
+                            (omega*omegap*omegadp)
+                       WP3_plus=WP3_plus+WP3
+                       Gamma_plus(N_plus_count)=WP3
+                       ijkb(:,N_plus_count)=(/i,j,k/)
+                       qqqb(:,N_plus_count)=(/list(ll),ii,ss/)
+                       rqpb(:,N_plus_count)=realqprime
+                       rqdb(:,N_plus_count)=realqdprime
+                    end if
+                 end if
+              end do ! k
+           end do ! ii
+        end do  ! j
+        if(N_plus_count.gt.0) then
+           call rust_vp_batch_plus(N_plus_count,ijkb(:,1:N_plus_count), &
+                qqqb(:,1:N_plus_count),rqpb(:,1:N_plus_count), &
+                rqdb(:,1:N_plus_count),eigenvect,vout(:,1:N_plus_count))
+           do ii=1,N_plus_count
+              Gamma_plus(ii)=hbarp*pi/4.d0*Gamma_plus(ii)* &
+                   (vout(1,ii)**2+vout(2,ii)**2)*5.60626442*1.d8/nptk
+           end do
+        end if
+        deallocate(ijkb,qqqb,rqpb,rqdb,vout)
+        WP3_plus=WP3_plus/nptk
+     end if
+#else
      ! Loop over all processes, detecting those that are allowed and
      ! computing their amplitudes.
      if(omega.ne.0) then
@@ -439,6 +509,7 @@ module processes
         end do  ! j
         WP3_plus=WP3_plus/nptk
      end if
+#endif
    end subroutine Ind_plus
  
    ! Scattering amplitudes of emission processes. See Ind_plus() for details.
@@ -464,6 +535,10 @@ module processes
      real(kind=8) :: realqprime(3),realqdprime(3)
      real(kind=8) :: WP3
      complex(kind=8) :: Vp
+#ifdef USE_RUST_VP
+     integer(kind=4),allocatable :: ijkb(:,:),qqqb(:,:)
+     real(kind=8),allocatable :: rqpb(:,:),rqdb(:,:),vout(:,:)
+#endif
  
      do ii=0,Ngrid(1)-1        ! G1 direction
         do jj=0,Ngrid(2)-1     ! G2 direction
@@ -478,6 +553,57 @@ module processes
      ll=int((mm-1)/Nbands)+1
      q=IJK(:,list(ll))
      omega=energy(list(ll),i)
+#ifdef USE_RUST_VP
+     if(omega.ne.0) then
+        allocate(ijkb(3,max(1,N_minus)),qqqb(3,max(1,N_minus)), &
+             rqpb(3,max(1,N_minus)),rqdb(3,max(1,N_minus)),vout(2,max(1,N_minus)))
+        do j=1,Nbands
+           do ii=1,nptk
+              qprime=IJK(:,ii)
+              realqprime=matmul(rlattvec,qprime/dble(ngrid))
+              omegap=energy(ii,j)
+              fBEprime=1.d0/(exp(hbar*omegap/Kb/T)-1.D0)
+              do k=1,Nbands
+                 qdprime=q-qprime
+                 qdprime=modulo(qdprime,Ngrid)
+                 realqdprime=matmul(rlattvec,qdprime/dble(ngrid))
+                 ss=Index_N(qdprime(1),qdprime(2),qdprime(3))
+                 omegadp=energy(ss,k)
+                 if ((omegap.ne.0).and.(omegadp.ne.0)) then
+                    sigma=scalebroad*base_sigma(&
+                         velocity(ii,j,:)-velocity(ss,k,:))
+                    if (abs(omega-omegap-omegadp).le.(2.d0*sigma)) then
+                       N_minus_count=N_minus_count+1
+                       Indof2ndPhonon_minus(N_minus_count)=(ii-1)*Nbands+j
+                       Indof3rdPhonon_minus(N_minus_count)=(ss-1)*Nbands+k
+                       fBEdprime=1.d0/(exp(hbar*omegadp/Kb/T)-1.D0)
+                       WP3=(fBEprime+fBEdprime+1)*&
+                            exp(-(omega-omegap-omegadp)**2/(sigma**2))/sigma/sqrt(Pi)/&
+                            (omega*omegap*omegadp)
+                       WP3_minus=WP3_minus+WP3
+                       Gamma_minus(N_minus_count)=WP3
+                       ijkb(:,N_minus_count)=(/i,j,k/)
+                       qqqb(:,N_minus_count)=(/list(ll),ii,ss/)
+                       rqpb(:,N_minus_count)=realqprime
+                       rqdb(:,N_minus_count)=realqdprime
+                    end if
+                 end if
+              end do ! k
+           end do ! ii
+        end do  ! j
+        if(N_minus_count.gt.0) then
+           call rust_vp_batch_minus(N_minus_count,ijkb(:,1:N_minus_count), &
+                qqqb(:,1:N_minus_count),rqpb(:,1:N_minus_count), &
+                rqdb(:,1:N_minus_count),eigenvect,vout(:,1:N_minus_count))
+           do ii=1,N_minus_count
+              Gamma_minus(ii)=hbarp*pi/4.d0*Gamma_minus(ii)* &
+                   (vout(1,ii)**2+vout(2,ii)**2)*5.60626442*1.d8/nptk
+           end do
+        end if
+        deallocate(ijkb,qqqb,rqpb,rqdb,vout)
+        WP3_minus=WP3_minus*5.d-1/nptk
+     end if
+#else
      if(omega.ne.0) then
         do j=1,Nbands
            do ii=1,nptk
@@ -518,6 +644,7 @@ module processes
         end do  ! j
         WP3_minus=WP3_minus*5.d-1/nptk
      end if
+#endif
    end subroutine Ind_minus
  
    ! Wrapper around Ind_plus and Ind_minus that splits the work among processors.
