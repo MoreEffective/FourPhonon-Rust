@@ -45,8 +45,23 @@ gfortran -O2 -ffree-line-length-none ../rust/test/test_vp4.f90 /tmp/rust_vp.o \
 ```
 
 Note: `Example-Si` default `CONTROL` uses exact (non-sampled) 4ph enumeration,
-which produces ~7.62e10 allowed processes; see root `README.md` section 5 for
-its computational budget and recommended sampling settings.
+which produces ~7.62e10 allowed processes (~24 CPU-days per core-scale node in
+the original Fortran `Vp` kernel even after 3ph acceleration; much less with
+Rust 4ph batch, but still a heavy multi-core job).  For routine runs on such
+grids, use FourPhonon's built-in sampling (`four_phonon_iteration = .false.`,
+`num_sample_process_4ph_phase_space = 100000`, `num_sample_process_4ph = 100000`).
+Avoid `four_phonon_iteration = .true.` when allowed 4ph process counts reach
+~1e9 per channel: storing the `Indof*` and `Gamma` arrays costs ~30 GB per MPI
+process per `1e9` processes in each channel.
+
+On `Example-LiCoO2` (`Ntri_4fc = 4636`, 12 bands, 10³ grid, `scalebroad = 0.01`),
+the original Fortran `Vp_pm` takes ~2.73 ms per process versus ~0.16 ms for
+Rust batch (`~16.8x` on the AVX-only test CPU), and ~0.30 ms for Rust single
+`fp4_vp` (`~9x`).  End-to-end on one `+-` RTA mode (`N_plusminus = 276,338`),
+original Fortran took `781.5 s` and the optimized Rust-batched `RTA_plusminus`
+took `47.8 s` (`16.35x`), with `Gamma` relative difference `2.7e-16` and `WP4`
+difference `0`.  `NP_plusminus` on another mode dropped from `20.5 s` to `4.3 s`
+(`4.74x`) with bit-identical `N` and `P`.
 
 ---
 
