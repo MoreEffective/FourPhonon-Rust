@@ -1,11 +1,58 @@
-# Rust acceleration of the three-phonon matrix elements (Vp_plus / Vp_minus)
+# Rust acceleration of three- and four-phonon matrix elements
 
-This directory contains the Rust implementation of the hottest kernel of
-`FourPhonon` (this fork, `FourPhonon-Rust`): the three-phonon scattering
-matrix elements `Vp_plus` and `Vp_minus` (originally `Src/processes.f90`),
-together with the batch interface used by `Ind_plus` / `Ind_minus`.
+This directory contains the Rust implementation of the three-phonon
+(`Vp_plus` / `Vp_minus`) and four-phonon (`Vp_pp` / `Vp_pm` / `Vp_mm`) matrix
+elements used by `FourPhonon-Rust` (`Src/processes.f90`), together with the
+batch interfaces.  Four-phonon kernels live in `fp3rust/src/vp4.rs` and use
+their own context `vp4_ctx` in `Src/rust_vp.f90` (initialized via
+`rust_vp4_init` after `read4fc` in `Src/ShengBTE.f90`).
 
-## Why this kernel
+## Four-phonon kernels (`fp4_*`)
+
+* `fp4_init`: deduplicates `R_s`, `R_t`, `R_u` (13 distinct vectors each for
+  `Example-Si`, vs `Ntri_4fc = 1522` triplets), groups IFC blocks by atom
+  quadruple `g` (`natoms^4` groups) and pre-multiplies `Phi` by the mass factor.
+  Only `n_rs + n_rt + n_ru` (`39` for Si) phases per process are evaluated
+  instead of `3*Ntri_4fc` (`4566`).
+* `fp4_vp(ctx, mode, i, j, k, l, q0, qp, qd, qt, rqp, rqd, rqt, eig, out)`:
+  single process (`mode` = 0 for `pp`, 1 for `pm`, 2 for `mm`).
+* `fp4_vp_batch(ctx, n, mode, i, q0, jkl, qqq, rqp, rqd, rqt, eig, out)`:
+  batch kernel for processes sharing incoming branch `i` and q-point `q0`
+  (`jkl` = 3n `(j,k,l)`, `qqq` = 3n `(qp,qd,qt)`, `out` = 2n `[re,im]`).
+  Internally tiles by 16 processes, builds outer products per atom quadruple
+  once per tile and reuses them across all combos of that group with AVX2+FMA,
+  AVX or scalar dispatch.
+
+Kernel results on `Example-Si` (`FORCE_CONSTANTS_4TH`, Xeon E5-2697 v2 with AVX
+only, no FMA; self-contained `rust/test/test_vp4.f90`):
+
+```
+Ntri_4fc = 1522
+mode= 0: max abs err 3.78e-15, Fortran 923 us -> Rust single 91 us, batch 42 us (21.9x)
+mode= 1: max abs err 2.24e-15, Fortran 926 us -> Rust single 96 us, batch 45 us (20.6x)
+mode= 2: max abs err 2.22e-15, Fortran 941 us -> Rust single 92 us, batch 43 us (22.1x)
+batch vs single max abs diff ~ 1.5e-15 (including partial batch n=17)
+```
+
+To rebuild/run `test_vp4`:
+
+```bash
+cd Src
+gfortran -O2 -ffree-line-length-none -c rust_vp.f90 -J /tmp -o /tmp/rust_vp.o
+gfortran -O2 -ffree-line-length-none ../rust/test/test_vp4.f90 /tmp/rust_vp.o \
+    ../rust/fp3rust/target/release/libfp3rust.a -lpthread -ldl -lm -o /tmp/test_vp4
+/tmp/test_vp4 ../../Example-Si/input/FORCE_CONSTANTS_4TH
+```
+
+Note: `Example-Si` default `CONTROL` uses exact (non-sampled) 4ph enumeration,
+which produces ~7.62e10 allowed processes; see root `README.md` section 5 for
+its computational budget and recommended sampling settings.
+
+---
+
+## Three-phonon kernels (`Vp_plus` / `Vp_minus`)
+
+### Why this kernel
 
 In the reference run (`result_1/output`, 32 MPI ranks, 1082.5 s total) the
 `Ind_driver` stage (process list + matrix elements) takes ~898 s, i.e. 83% of
@@ -19,7 +66,7 @@ every one of the `Ntri = 34094` third-order IFC triplets:
 For the Si test case this is ~5.8e6 processes x 34094 triplets x 27 complex
 multiply-adds.
 
-## What the Rust kernel does
+### What the Rust kernel does
 
 1. **Pre-aggregation (`fp3_init`)** - the triplets are grouped by
    `(R_j, R_k, atom triple)` and their `Phi` blocks are summed (including the
@@ -48,8 +95,10 @@ below the 0.1% Monte-Carlo noise of the four-phonon sampling.
 
 | File | Role |
 |---|---|
-| `fp3rust/Cargo.toml`, `fp3rust/src/lib.rs` | Rust crate (staticlib + cdylib) |
-| `../Src/rust_vp.f90` | Fortran `iso_c_binding` wrapper and context handle |
+| `fp3rust/Cargo.toml`, `fp3rust/src/lib.rs` | Rust crate (staticlib + cdylib), 3ph kernels |
+| `fp3rust/src/vp4.rs` | Rust 4ph `Vp_pp` / `Vp_pm` / `Vp_mm` single and batch kernels |
+| `test/test_vp4.f90` | Standalone 4ph validation and benchmark harness |
+| `../Src/rust_vp.f90` | Fortran `iso_c_binding` wrapper and 3ph/4ph context handles |
 | `../Src/processes.f90` | `Vp_plus/Vp_minus` and `Ind_plus/Ind_minus` patched under `#ifdef USE_RUST_VP`; original code kept under `#else` |
 | `../Src/ShengBTE.f90` | calls `rust_vp_init` after `read3fc` |
 | `../Src/arch.make`, `../Src/Makefile` | `-DUSE_RUST_VP`, Rust library build/link rules |

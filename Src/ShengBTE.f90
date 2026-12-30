@@ -46,7 +46,7 @@ program ShengBTE
   use integrals
   use omp_lib
 #ifdef USE_RUST_VP
-  use rust_vp, only: rust_vp_init
+  use rust_vp, only: rust_vp_init, rust_vp4_init
 #endif
   implicit none
 
@@ -709,6 +709,10 @@ program ShengBTE
   ! Load the 4th-IFCs from FORCE_CONSTANTS_4TH.
   if (four_phonon) then
       call read4fc(Ntri_4fc,Psi,R_s,R_t,R_u,Index_r,Index_s,Index_t,Index_u)
+#ifdef USE_RUST_VP
+      call rust_vp4_init(Ntri_4fc,natoms,Nbands,nptk,Psi,R_s,R_t,R_u,&
+           Index_r,Index_s,Index_t,Index_u,masses,types)
+#endif
   end if
 
   call mode_grun(energy,eigenvect,Ntri,Phi,R_j,R_k,&

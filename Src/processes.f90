@@ -16,7 +16,8 @@ module processes
    use config
    use omp_lib
 #ifdef USE_RUST_VP
-   use rust_vp, only: rust_vp_plus, rust_vp_minus, rust_vp_batch_plus, rust_vp_batch_minus
+   use rust_vp, only: rust_vp_plus, rust_vp_minus, rust_vp_batch_plus, rust_vp_batch_minus, &
+        rust_vp4, rust_vp4_batch
 #endif
    implicit none
  
@@ -189,7 +190,13 @@ module processes
        integer(kind=4) :: uu
        complex(kind=8) :: prefactor
        complex(kind=8) :: Vp0
- 
+
+#ifdef USE_RUST_VP
+       Vp_pp = rust_vp4(0, i, j, k, l, q, qprime, qdprime, qtprime, &
+            realqprime, realqdprime, realqtprime, eigenvect)
+       return
+#endif
+
        Vp_pp=0.d0
  
        do ll=1,Ntri
@@ -253,7 +260,13 @@ module processes
        integer(kind=4) :: uu
        complex(kind=8) :: prefactor
        complex(kind=8) :: Vp0
- 
+
+#ifdef USE_RUST_VP
+       Vp_pm = rust_vp4(1, i, j, k, l, q, qprime, qdprime, qtprime, &
+            realqprime, realqdprime, realqtprime, eigenvect)
+       return
+#endif
+
        Vp_pm=0.d0
  
        do ll=1,Ntri
@@ -317,7 +330,13 @@ module processes
     integer(kind=4) :: uu
     complex(kind=8) :: prefactor
     complex(kind=8) :: Vp0
- 
+
+#ifdef USE_RUST_VP
+    Vp_mm = rust_vp4(2, i, j, k, l, q, qprime, qdprime, qtprime, &
+         realqprime, realqdprime, realqtprime, eigenvect)
+    return
+#endif
+
     Vp_mm=0.d0
  
     do ll=1,Ntri
@@ -2389,18 +2408,23 @@ module processes
    ! their contribution to phase space.
    subroutine NP_plusplus(mm,energy,velocity,Nlist,List,IJK,N_plusplus,P_plusplus)
      implicit none
- 
+
      integer(kind=4),intent(in) :: mm,NList,List(Nlist),IJK(3,nptk)
      real(kind=8),intent(in) :: energy(nptk,Nbands),velocity(nptk,Nbands,3)
      integer(kind=8),intent(out) :: N_plusplus
      real(kind=8),intent(out) :: P_plusplus
- 
+
      integer(kind=4) :: q(3),qprime(3),qdprime(3),qtprime(3),i,j,k,l
      integer(kind=4) :: Index_N(0:(Ngrid(1)-1),0:(Ngrid(2)-1),0:(Ngrid(3)-1))
      integer(kind=4) :: ii,jj,kk,ll,ss,startbranch
      real(kind=8) :: sigma
      real(kind=8) :: omega,omegap,omegadp,omegatp
- 
+     ! sigma depends only on (k,l), never on j: hoist it out of the j loop and
+     ! precompute per-branch quantities.  Summation order and formulas are kept
+     ! identical to the reference loop.
+     real(kind=8) :: sig_t(Nbands,Nbands),sig_use(Nbands,Nbands)
+     real(kind=8) :: ep(Nbands),edp(Nbands),etp(Nbands),dE
+
      do ii=0,Ngrid(1)-1       ! G1 direction
        do jj=0,Ngrid(2)-1     ! G2 direction
           do kk=0,Ngrid(3)-1  ! G3 direction
@@ -2416,61 +2440,76 @@ module processes
      omega=energy(list(ll),i)
      if (omega.ne.0) then
        do ii=1,nptk
+          qprime=IJK(:,ii)
+          do j=1,Nbands
+             ep(j)=energy(ii,j)
+          end do
           do jj=ii,nptk
-             ! do ss=1,nptk    
-                qprime=IJK(:,ii)
-                qdprime=IJK(:,jj)
-                ! ----------- fix -----------
-                qtprime=modulo(q+qprime+qdprime,ngrid)
-                ss=Index_N(qtprime(1),qtprime(2),qtprime(3)) ! Instead of iteration, calculate momentem ss from other phonons can have higher efficiency.
-                ! ----------- end fix -----------
-                ! qtprime=IJK(:,ss)
-                if (ss.ge.1) then
-                   ! if (all(qtprime.eq.modulo(q+qprime+qdprime,ngrid))) then
-                      do j=1,Nbands
-                         startbranch=1
-                         if(jj==ii) startbranch=j
-                         do k=startbranch,Nbands
-                            do l=1,Nbands
-                               omegap=energy(ii,j)
-                               omegadp=energy(jj,k)
-                               omegatp=energy(ss,l)
-                               if ((omegap.ne.0).and.(omegadp.ne.0).and.(omegatp.ne.0)) then
-                                  sigma=scalebroad*base_sigma(&
-                                  -velocity(jj,k,:)+velocity(ss,l,:))
-                                  if (abs(omega+omegap+omegadp-omegatp).le.sigma) then
-                                     if (sigma.le.0.001) sigma=1/sqrt(Pi)
-                                     N_plusplus=N_plusplus+1
-                                     P_plusplus=P_plusplus+&
-                                           exp(-(omega+omegap+omegadp-omegatp)**2/(sigma**2))/&
-                                           (sigma*sqrt(Pi)*dble(nptk)**3*nbands**4)
-                                  end if
-                               end if
-                            end do
-                         end do
-                      end do
-                   ! end if
-                end if
-             ! end do
+             qdprime=IJK(:,jj)
+             qtprime=modulo(q+qprime+qdprime,ngrid)
+             ss=Index_N(qtprime(1),qtprime(2),qtprime(3))
+             do k=1,Nbands
+                edp(k)=energy(jj,k)
+             end do
+             do l=1,Nbands
+                etp(l)=energy(ss,l)
+             end do
+             do k=1,Nbands
+                do l=1,Nbands
+                   sig_t(k,l)=-1.d0
+                   sig_use(k,l)=1.d0
+                   if ((edp(k).ne.0.d0).and.(etp(l).ne.0.d0)) then
+                      sigma=scalebroad*base_sigma(&
+                      -velocity(jj,k,:)+velocity(ss,l,:))
+                      sig_t(k,l)=sigma
+                      if (sigma.le.0.001) sigma=1/sqrt(Pi)
+                      sig_use(k,l)=sigma
+                   end if
+                end do
+             end do
+             do j=1,Nbands
+                omegap=ep(j)
+                if (omegap.eq.0.d0) cycle
+                startbranch=1
+                if(jj==ii) startbranch=j
+                do k=startbranch,Nbands
+                   omegadp=edp(k)
+                   do l=1,Nbands
+                      omegatp=etp(l)
+                      dE=omega+omegap+omegadp-omegatp
+                      if (abs(dE).le.sig_t(k,l)) then
+                         sigma=sig_use(k,l)
+                         N_plusplus=N_plusplus+1
+                         P_plusplus=P_plusplus+&
+                               exp(-dE**2/(sigma**2))/&
+                               (sigma*sqrt(Pi)*dble(nptk)**3*nbands**4)
+                      end if
+                   end do
+                end do
+             end do
           end do
        end do
      end if
-   end subroutine
- 
+   end subroutine NP_plusplus
+
    subroutine NP_plusminus(mm,energy,velocity,Nlist,List,IJK,N_plusminus,P_plusminus)
        implicit none
- 
+
        integer(kind=4),intent(in) :: mm,NList,List(Nlist),IJK(3,nptk)
        real(kind=8),intent(in) :: energy(nptk,Nbands),velocity(nptk,Nbands,3)
        integer(kind=8),intent(out) :: N_plusminus
        real(kind=8),intent(out) :: P_plusminus
- 
+
        integer(kind=4) :: q(3),qprime(3),qdprime(3),qtprime(3),i,j,k,l
        integer(kind=4) :: Index_N(0:(Ngrid(1)-1),0:(Ngrid(2)-1),0:(Ngrid(3)-1))
-       integer(kind=4) :: ii,jj,kk,ll,ss,startbranch
+       integer(kind=4) :: ii,jj,kk,ll,ss,startbranch,lstart
        real(kind=8) :: sigma
        real(kind=8) :: omega,omegap,omegadp,omegatp
- 
+       real(kind=8) :: sig_t(Nbands,Nbands),sig_use(Nbands,Nbands)
+       real(kind=8) :: ep(Nbands),edp(Nbands),etp(Nbands),dE
+       logical :: ok_kl(Nbands,Nbands),ok_jk(Nbands,Nbands),ok_jl(Nbands,Nbands)
+       integer :: L0
+
        do ii=0,Ngrid(1)-1     ! G1 direction
        do jj=0,Ngrid(2)-1     ! G2 direction
           do kk=0,Ngrid(3)-1  ! G3 direction
@@ -2482,68 +2521,93 @@ module processes
        P_plusminus=0.d00
        i=modulo(mm-1,Nbands)+1
        ll=int((mm-1)/Nbands)+1
-       q=IJK(:,list(ll))
-       omega=energy(list(ll),i)
+       L0=list(ll)
+       q=IJK(:,L0)
+       omega=energy(L0,i)
        if (omega.ne.0) then
           do ii=1,nptk
+             qprime=IJK(:,ii)
+             do j=1,Nbands
+                ep(j)=energy(ii,j)
+             end do
              do jj=1,nptk
-                ! do ss=jj,nptk
-                   qprime=IJK(:,ii)
-                   qdprime=IJK(:,jj)
-                ! ----------- fix -----------
-                   qtprime=modulo(q+qprime-qdprime,ngrid)
-                   ss=Index_N(qtprime(1),qtprime(2),qtprime(3)) ! Instead of iteration, calculate momentem ss from other phonons can have higher efficiency.
-                ! ----------- end fix -----------
-                   ! qtprime=IJK(:,ss)
-                   if (ss.ge.jj) then
-                      ! if (all(qtprime.eq.modulo(q+qprime-qdprime,ngrid))) then
-                         do j=1,Nbands
-                            do k=1,Nbands
-                               startbranch=1
-                               if(ss==jj) startbranch=k
-                               do l=startbranch,Nbands
-                                  omegap=energy(ii,j)
-                                  omegadp=energy(jj,k)
-                                  omegatp=energy(ss,l)
-                                  if ((omegap.ne.0).and.(omegadp.ne.0).and.(omegatp.ne.0)) then
-                                     sigma=scalebroad*base_sigma(&
-                                     velocity(jj,k,:)-velocity(ss,l,:))
-                                     if ((list(ll).ne.jj .or. i.ne.k).and.(list(ll).ne.ss .or. i.ne.l).and.&
-                                        (ii.ne.jj .or. j.ne.k).and.(ii.ne.ss .or. j.ne.l) )then ! none of the two pairs can be the same
-                                        if (abs(omega+omegap-omegadp-omegatp).le.sigma) then
-                                           if (sigma.le.0.001) sigma=1/sqrt(Pi)
-                                           N_plusminus=N_plusminus+1
-                                           P_plusminus=P_plusminus+&
-                                                 exp(-(omega+omegap-omegadp-omegatp)**2/(sigma**2))/&
-                                                 (sigma*sqrt(Pi)*dble(nptk)**3*nbands**4) 
-                                        end if
-                                     end if
-                                  end if
-                               end do
-                            end do
+                qdprime=IJK(:,jj)
+                qtprime=modulo(q+qprime-qdprime,ngrid)
+                ss=Index_N(qtprime(1),qtprime(2),qtprime(3))
+                if (ss.ge.jj) then
+                   do k=1,Nbands
+                      edp(k)=energy(jj,k)
+                      do l=1,Nbands
+                         etp(l)=energy(ss,l)
+                      end do
+                   end do
+                   do k=1,Nbands
+                      do l=1,Nbands
+                         ok_kl(k,l)=.false.
+                         sig_t(k,l)=-1.d0
+                         sig_use(k,l)=1.d0
+                         if ((edp(k).ne.0.d0).and.(etp(l).ne.0.d0)) then
+                            sigma=scalebroad*base_sigma(&
+                            velocity(jj,k,:)-velocity(ss,l,:))
+                            sig_t(k,l)=sigma
+                            if (sigma.le.0.001) sigma=1/sqrt(Pi)
+                            sig_use(k,l)=sigma
+                            ok_kl(k,l)=(L0.ne.jj .or. i.ne.k).and.(L0.ne.ss .or. i.ne.l)
+                         end if
+                      end do
+                   end do
+                   do j=1,Nbands
+                      do k=1,Nbands
+                         ok_jk(j,k)=(ii.ne.jj .or. j.ne.k)
+                      end do
+                      do l=1,Nbands
+                         ok_jl(j,l)=(ii.ne.ss .or. j.ne.l)
+                      end do
+                   end do
+                   do j=1,Nbands
+                      omegap=ep(j)
+                      if (omegap.eq.0.d0) cycle
+                      do k=1,Nbands
+                         omegadp=edp(k)
+                         startbranch=1
+                         if(ss==jj) startbranch=k
+                         do l=startbranch,Nbands
+                            if (ok_kl(k,l).and.ok_jk(j,k).and.ok_jl(j,l)) then
+                               omegatp=etp(l)
+                               dE=omega+omegap-omegadp-omegatp
+                               if (abs(dE).le.sig_t(k,l)) then
+                                  sigma=sig_use(k,l)
+                                  N_plusminus=N_plusminus+1
+                                  P_plusminus=P_plusminus+&
+                                        exp(-dE**2/(sigma**2))/&
+                                        (sigma*sqrt(Pi)*dble(nptk)**3*nbands**4)
+                               end if
+                            end if
                          end do
-                      ! end if
-                   end if
-                ! end do
+                      end do
+                   end do
+                end if
              end do
           end do
         end if
    end subroutine
- 
+
    subroutine NP_minusminus(mm,energy,velocity,Nlist,List,IJK,N_minusminus,P_minusminus)
        implicit none
- 
+
        integer(kind=4),intent(in) :: mm,NList,List(Nlist),IJK(3,nptk)
        real(kind=8),intent(in) :: energy(nptk,Nbands),velocity(nptk,Nbands,3)
        integer(kind=8),intent(out) :: N_minusminus
        real(kind=8),intent(out) :: P_minusminus
- 
+
        integer(kind=4) :: q(3),qprime(3),qdprime(3),qtprime(3),i,j,k,l
        integer(kind=4) :: Index_N(0:(Ngrid(1)-1),0:(Ngrid(2)-1),0:(Ngrid(3)-1))
-       integer(kind=4) :: ii,jj,kk,ll,ss,startbranch
+       integer(kind=4) :: ii,jj,kk,ll,ss,startbranch,startbranch1,lstart
        real(kind=8) :: sigma
        real(kind=8) :: omega,omegap,omegadp,omegatp
- 
+       real(kind=8) :: sig_t(Nbands,Nbands),sig_use(Nbands,Nbands)
+       real(kind=8) :: ep(Nbands),edp(Nbands),etp(Nbands),dE
+
        do ii=0,Ngrid(1)-1        ! G1 direction
        do jj=0,Ngrid(2)-1     ! G2 direction
           do kk=0,Ngrid(3)-1  ! G3 direction
@@ -2559,48 +2623,61 @@ module processes
        omega=energy(list(ll),i)
        if (omega.ne.0) then
           do ii=1,nptk
+             qprime=IJK(:,ii)
+             do j=1,Nbands
+                ep(j)=energy(ii,j)
+             end do
              do jj=ii,nptk
-                ! do ss=jj,nptk
-                   qprime=IJK(:,ii)
-                   qdprime=IJK(:,jj)
-                ! ----------- fix -----------
-                   qtprime=modulo(q-qprime-qdprime,ngrid)
-                   ss=Index_N(qtprime(1),qtprime(2),qtprime(3)) ! Instead of iteration, calculate momentem ss from other phonons can have higher efficiency.
-                ! ----------- end fix -----------
-                   ! qtprime=IJK(:,ss)
-                   if (ss.ge.jj) then
-                      ! if (all(qtprime.eq.modulo(q-qprime-qdprime,ngrid))) then
-                         do j=1,Nbands
-                            startbranch=1
-                            if(jj==ii) startbranch=j
-                            do k=startbranch,Nbands
-                               startbranch=1
-                               if(ss==jj) startbranch=k
-                               do l=startbranch,Nbands
-                                  omegap=energy(ii,j)
-                                  omegadp=energy(jj,k)
-                                  omegatp=energy(ss,l)
-                                  if ((omegap.ne.0).and.(omegadp.ne.0).and.(omegatp.ne.0)) then
-                                     sigma=scalebroad*base_sigma(&
-                                     velocity(jj,k,:)-velocity(ss,l,:))
-                                     if (abs(omega-omegap-omegadp-omegatp).le.sigma) then
-                                        if (sigma.le.0.001) sigma=1/sqrt(Pi)
-                                        N_minusminus=N_minusminus+1
-                                        P_minusminus=P_minusminus+&
-                                              exp(-(omega-omegap-omegadp-omegatp)**2/(sigma**2))/&
-                                              (sigma*sqrt(Pi)*dble(nptk)**3*nbands**4)
-                                     end if
-                                  end if
-                               end do
-                            end do
+                qdprime=IJK(:,jj)
+                qtprime=modulo(q-qprime-qdprime,ngrid)
+                ss=Index_N(qtprime(1),qtprime(2),qtprime(3))
+                if (ss.ge.jj) then
+                   do k=1,Nbands
+                      edp(k)=energy(jj,k)
+                   end do
+                   do l=1,Nbands
+                      etp(l)=energy(ss,l)
+                   end do
+                   do k=1,Nbands
+                      do l=1,Nbands
+                         sig_t(k,l)=-1.d0
+                         sig_use(k,l)=1.d0
+                         if ((edp(k).ne.0.d0).and.(etp(l).ne.0.d0)) then
+                            sigma=scalebroad*base_sigma(&
+                            velocity(jj,k,:)-velocity(ss,l,:))
+                            sig_t(k,l)=sigma
+                            if (sigma.le.0.001) sigma=1/sqrt(Pi)
+                            sig_use(k,l)=sigma
+                         end if
+                      end do
+                   end do
+                   do j=1,Nbands
+                      omegap=ep(j)
+                      if (omegap.eq.0.d0) cycle
+                      startbranch=1
+                      if(jj==ii) startbranch=j
+                      do k=startbranch,Nbands
+                         omegadp=edp(k)
+                         startbranch1=1
+                         if(ss==jj) startbranch1=k
+                         do l=startbranch1,Nbands
+                            omegatp=etp(l)
+                            dE=omega-omegap-omegadp-omegatp
+                            if (abs(dE).le.sig_t(k,l)) then
+                               sigma=sig_use(k,l)
+                               N_minusminus=N_minusminus+1
+                               P_minusminus=P_minusminus+&
+                                     exp(-dE**2/(sigma**2))/&
+                                     (sigma*sqrt(Pi)*dble(nptk)**3*nbands**4)
+                            end if
                          end do
-                      ! end if
-                   end if
-                ! end do
+                      end do
+                   end do
+                end if
              end do
           end do
-        end if
-   end subroutine
+       end if
+   end subroutine NP_minusminus
 
    ! Compute the number of allowed four-phonon ++ +- -- processes and
    ! their contribution to phase space using sampling method.
@@ -2649,7 +2726,8 @@ module processes
  
           call random_seed()
           call random_number(rand_matrix)
-          iter=0
+          ! Fix off-by-one OOB: iter from 1..N indexes rand_matrix(1..5N) exactly N times.
+          iter=1
           do while (iter<=num_sample_process_4ph_phase_space)
              matrix_iter = (iter-1)*5
              ii=1+FLOOR(INT(nptk+1-1)*rand_matrix(matrix_iter+1)) ! phonon2 momentum [1:nptk]
@@ -2737,7 +2815,8 @@ module processes
  
           call random_seed()
           call random_number(rand_matrix)
-          iter=0
+          ! Fix off-by-one OOB: iter from 1..N indexes rand_matrix(1..5N) exactly N times.
+          iter=1
           do while (iter<=num_sample_process_4ph_phase_space)
              matrix_iter = (iter-1)*5
              ii=1+FLOOR(INT(nptk+1-1)*rand_matrix(matrix_iter+1)) ! phonon2 momentum [1:nptk]
@@ -2826,7 +2905,8 @@ module processes
  
           call random_seed()
           call random_number(rand_matrix)
-          iter=0
+          ! Fix off-by-one OOB: iter from 1..N indexes rand_matrix(1..5N) exactly N times.
+          iter=1
           do while (iter<=num_sample_process_4ph_phase_space)
              matrix_iter = (iter-1)*5
              ii=1+FLOOR(INT(nptk+1-1)*rand_matrix(matrix_iter+1)) ! phonon2 momentum [1:nptk]
@@ -3382,7 +3462,7 @@ module processes
        Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l,IJK,&
        Indof2ndPhonon_plusplus,Indof3rdPhonon_plusplus,Indof4thPhonon_plusplus,Gamma_plusplus,WP4_plusplus)
      implicit none
- 
+
      integer(kind=4),intent(in) :: mm,NList,List(Nlist),IJK(3,nptk),Ntri
      integer(kind=8),intent(in) :: N_plusplus
      integer(kind=4),intent(in) :: Index_i(Ntri),Index_j(Ntri),Index_k(Ntri),Index_l(Ntri)
@@ -3391,7 +3471,7 @@ module processes
      complex(kind=8),intent(in) :: eigenvect(nptk,Nbands,Nbands)
      integer(kind=8),intent(out) :: Indof2ndPhonon_plusplus(N_plusplus),Indof3rdPhonon_plusplus(N_plusplus),Indof4thPhonon_plusplus(N_plusplus)
      real(kind=8),intent(out) :: Gamma_plusplus(N_plusplus),WP4_plusplus
- 
+
      integer(kind=4) :: q(3),qprime(3),qdprime(3),qtprime(3),i,j,k,l
      integer(kind=8) :: N_plusplus_count
      integer(kind=4) :: Index_N(0:(Ngrid(1)-1),0:(Ngrid(2)-1),0:(Ngrid(3)-1))
@@ -3402,12 +3482,23 @@ module processes
      real(kind=8) :: realqprime(3),realqdprime(3),realqtprime(3)
      real(kind=8) :: WP4
      complex(kind=8) :: Vp
- 
+     real(kind=8) :: sig_t(Nbands,Nbands),sig_use(Nbands,Nbands)
+     real(kind=8) :: ep(Nbands),edp(Nbands),etp(Nbands),dE
+     real(kind=8) :: rq_all(3,nptk),fbe_all(nptk,Nbands)
+
      do ii=0,Ngrid(1)-1        ! G1 direction
         do jj=0,Ngrid(2)-1     ! G2 direction
            do kk=0,Ngrid(3)-1  ! G3 direction
               Index_N(ii,jj,kk)=(kk*Ngrid(2)+jj)*Ngrid(1)+ii+1
            end do
+        end do
+     end do
+     do ii=1,nptk
+        rq_all(:,ii)=matmul(rlattvec,IJK(:,ii)/dble(ngrid))
+     end do
+     do j=1,Nbands
+        do ii=1,nptk
+           fbe_all(ii,j)=1.d0/(exp(hbar*energy(ii,j)/Kb/T)-1.D0)
         end do
      end do
      N_plusplus_count=0
@@ -3416,61 +3507,73 @@ module processes
      ll=int((mm-1)/Nbands)+1
      q=IJK(:,list(ll))
      omega=energy(list(ll),i)
-     ! Loop over all processes, detecting those that are allowed and
-     ! computing their amplitudes. Compared to three-phonon, the new algorithm 
-     ! avoids double-counting when selecting allowed processes.
+     ! Momentum conservation fixes ss uniquely for each (ii,jj), replacing the
+     ! previous O(nptk^3) search loop by O(nptk^2) with identical output order.
      if (omega.ne.0) then
        do ii=1,nptk
+          qprime=IJK(:,ii)
+          realqprime=rq_all(:,ii)
+          do j=1,Nbands
+             ep(j)=energy(ii,j)
+          end do
           do jj=ii,nptk
-             do ss=1,nptk
-                qprime=IJK(:,ii)
-                realqprime=matmul(rlattvec,qprime/dble(ngrid))
-                qdprime=IJK(:,jj)
-                realqdprime=matmul(rlattvec,qdprime/dble(ngrid))
-                qtprime=IJK(:,ss)
-                realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
-                if (all(qtprime.eq.modulo(q+qprime+qdprime,ngrid))) then ! Momentum conservation law
-                   do j=1,Nbands
-                      startbranch=1
-                      if(jj==ii) startbranch=j
-                      do k=startbranch,Nbands
-                         do l=1,Nbands
-                            omegap=energy(ii,j)
-                            omegadp=energy(jj,k)
-                            omegatp=energy(ss,l)
-                            if ((omegap.ne.0).and.(omegadp.ne.0).and.(omegatp.ne.0)) then
-                               sigma=scalebroad*base_sigma(&
-                               -velocity(jj,k,:)+velocity(ss,l,:)) ! Unit of sigma is rad/ps
-                               if (abs(omega+omegap+omegadp-omegatp).le.sigma) then
-                                  N_plusplus_count=N_plusplus_count+1
-                                  ! Filtering those abnormal scattering rates (they actually strictly obey the energy conservation) 
-                                  ! and set the delta function to be 1
-                                  if (sigma.le.0.001) sigma=1/sqrt(Pi)
-                                  fBEprime=1.d0/(exp(hbar*omegap/Kb/T)-1.D0)
-                                  fBEdprime=1.d0/(exp(hbar*omegadp/Kb/T)-1.D0)
-                                  fBEtprime=1.d0/(exp(hbar*omegatp/Kb/T)-1.D0)
-                                  Indof2ndPhonon_plusplus(N_plusplus_count)=(ii-1)*Nbands+j
-                                  Indof3rdPhonon_plusplus(N_plusplus_count)=(jj-1)*Nbands+k
-                                  Indof4thPhonon_plusplus(N_plusplus_count)=(ss-1)*Nbands+l
-                                  WP4=(fBEprime*fBEdprime*(1+fBEtprime)-(1+fBEprime)*(1+fBEdprime)*fBEtprime)*&
-                                     exp(-(omega+omegap+omegadp-omegatp)**2/(sigma**2))/sigma/sqrt(Pi)/&
-                                     (omega*omegap*omegadp*omegatp)
-                                  if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0 ! Very-low frequency phonons
-                                  WP4_plusplus=WP4_plusplus+WP4
-                                  Vp=Vp_pp(i,j,k,l,list(ll),ii,jj,ss,&
-                                           realqprime,realqdprime,realqtprime,eigenvect,&
-                                           Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
-                                  Gamma_plusplus(N_plusplus_count)=hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
-                                  ! At this point, units of Gamma are
-                                  ! (1.d-34J*s)^2*(1.d12/s)^(-5)*1amu^(-4)*(ev/angstrom**4)^2,
-                                  ! that is, 3.37617087*1.d9 THz
-                                  Gamma_plusplus(N_plusplus_count)=Gamma_plusplus(N_plusplus_count)*3.37617087*1.d9/nptk/nptk
-                               end if
-                            end if
-                         end do
-                      end do
+             qdprime=IJK(:,jj)
+             realqdprime=rq_all(:,jj)
+             qtprime=modulo(q+qprime+qdprime,ngrid)
+             ss=Index_N(qtprime(1),qtprime(2),qtprime(3))
+             realqtprime=rq_all(:,ss)
+             do k=1,Nbands
+                edp(k)=energy(jj,k)
+             end do
+             do l=1,Nbands
+                etp(l)=energy(ss,l)
+             end do
+             do k=1,Nbands
+                do l=1,Nbands
+                   sig_t(k,l)=-1.d0
+                   sig_use(k,l)=1.d0
+                   if ((edp(k).ne.0.d0).and.(etp(l).ne.0.d0)) then
+                      sigma=scalebroad*base_sigma(-velocity(jj,k,:)+velocity(ss,l,:))
+                      sig_t(k,l)=sigma
+                      if (sigma.le.0.001) sigma=1/sqrt(Pi)
+                      sig_use(k,l)=sigma
+                   end if
+                end do
+             end do
+             do j=1,Nbands
+                omegap=ep(j)
+                if (omegap.eq.0.d0) cycle
+                startbranch=1
+                if(jj==ii) startbranch=j
+                fBEprime=fbe_all(ii,j)
+                do k=startbranch,Nbands
+                   omegadp=edp(k)
+                   fBEdprime=fbe_all(jj,k)
+                   do l=1,Nbands
+                      omegatp=etp(l)
+                      dE=omega+omegap+omegadp-omegatp
+                      if (abs(dE).le.sig_t(k,l)) then
+                         sigma=sig_use(k,l)
+                         N_plusplus_count=N_plusplus_count+1
+                         fBEtprime=fbe_all(ss,l)
+                         WP4=(fBEprime*fBEdprime*(1+fBEtprime)-(1+fBEprime)*(1+fBEdprime)*fBEtprime)*&
+                            exp(-dE**2/(sigma**2))/sigma/sqrt(Pi)/(omega*omegap*omegadp*omegatp)
+                         if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0
+                         WP4_plusplus=WP4_plusplus+WP4
+                         Indof2ndPhonon_plusplus(N_plusplus_count)=(ii-1)*Nbands+j
+                         Indof3rdPhonon_plusplus(N_plusplus_count)=(jj-1)*Nbands+k
+                         Indof4thPhonon_plusplus(N_plusplus_count)=(ss-1)*Nbands+l
+                         if (WP4.eq.0.d0) then
+                            Gamma_plusplus(N_plusplus_count)=0.d0
+                         else
+                            Vp=Vp_pp(i,j,k,l,list(ll),ii,jj,ss,realqprime,realqdprime,realqtprime,eigenvect,&
+                                     Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
+                            Gamma_plusplus(N_plusplus_count)=hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
+                            Gamma_plusplus(N_plusplus_count)=Gamma_plusplus(N_plusplus_count)*3.37617087*1.d9/nptk/nptk
+                         end if
+                      end if
                    end do
-                end if
+                end do
              end do
           end do
        end do
@@ -3483,7 +3586,7 @@ module processes
        Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l,IJK,&
        Indof2ndPhonon_plusminus,Indof3rdPhonon_plusminus,Indof4thPhonon_plusminus,Gamma_plusminus,WP4_plusminus)
      implicit none
- 
+
      integer(kind=4),intent(in) :: mm,NList,List(Nlist),IJK(3,nptk),Ntri
      integer(kind=8),intent(in) :: N_plusminus
      integer(kind=4),intent(in) :: Index_i(Ntri),Index_j(Ntri),Index_k(Ntri),Index_l(Ntri)
@@ -3492,18 +3595,23 @@ module processes
      complex(kind=8),intent(in) :: eigenvect(nptk,Nbands,Nbands)
      integer(kind=8),intent(out) :: Indof2ndPhonon_plusminus(N_plusminus),Indof3rdPhonon_plusminus(N_plusminus),Indof4thPhonon_plusminus(N_plusminus)
      real(kind=8),intent(out) :: Gamma_plusminus(N_plusminus),WP4_plusminus
- 
+
      integer(kind=4) :: q(3),qprime(3),qdprime(3),qtprime(3),i,j,k,l
      integer(kind=8) :: N_plusminus_count
      integer(kind=4) :: Index_N(0:(Ngrid(1)-1),0:(Ngrid(2)-1),0:(Ngrid(3)-1))
-     integer(kind=4) :: ii,jj,kk,ll,ss,startbranch
+     integer(kind=4) :: ii,jj,kk,ll,ss,startbranch,lstart
      real(kind=8) :: sigma
      real(kind=8) :: fBEprime,fBEdprime,fBEtprime
      real(kind=8) :: omega,omegap,omegadp,omegatp
      real(kind=8) :: realqprime(3),realqdprime(3),realqtprime(3)
      real(kind=8) :: WP4
      complex(kind=8) :: Vp
- 
+     real(kind=8) :: sig_t(Nbands,Nbands),sig_use(Nbands,Nbands)
+     real(kind=8) :: ep(Nbands),edp(Nbands),etp(Nbands),dE
+     real(kind=8) :: rq_all(3,nptk),fbe_all(nptk,Nbands)
+     logical :: ok_kl(Nbands,Nbands),ok_jk(Nbands,Nbands),ok_jl(Nbands,Nbands)
+     integer(kind=4) :: L0
+
      do ii=0,Ngrid(1)-1        ! G1 direction
         do jj=0,Ngrid(2)-1     ! G2 direction
            do kk=0,Ngrid(3)-1  ! G3 direction
@@ -3511,66 +3619,101 @@ module processes
            end do
         end do
      end do
+     do ii=1,nptk
+        rq_all(:,ii)=matmul(rlattvec,IJK(:,ii)/dble(ngrid))
+     end do
+     do j=1,Nbands
+        do ii=1,nptk
+           fbe_all(ii,j)=1.d0/(exp(hbar*energy(ii,j)/Kb/T)-1.D0)
+        end do
+     end do
      N_plusminus_count=0
      WP4_plusminus=0.d0
      i=modulo(mm-1,Nbands)+1
      ll=int((mm-1)/Nbands)+1
-     q=IJK(:,list(ll))
-     omega=energy(list(ll),i)
-     ! Loop over all processes, detecting those that are allowed and
-     ! computing their amplitudes.
+     L0=list(ll)
+     q=IJK(:,L0)
+     omega=energy(L0,i)
      if (omega.ne.0) then
        do ii=1,nptk
+          qprime=IJK(:,ii)
+          realqprime=rq_all(:,ii)
+          do j=1,Nbands
+             ep(j)=energy(ii,j)
+          end do
           do jj=1,nptk
-             do ss=jj,nptk
-                qprime=IJK(:,ii)
-                realqprime=matmul(rlattvec,qprime/dble(ngrid))
-                qdprime=IJK(:,jj)
-                realqdprime=matmul(rlattvec,qdprime/dble(ngrid))
-                qtprime=IJK(:,ss)
-                realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
-                if (all(qtprime.eq.modulo(q+qprime-qdprime,ngrid))) then
-                   do j=1,Nbands
-                      do k=1,Nbands
-                         startbranch=1
-                         if(ss==jj) startbranch=k
-                         do l=startbranch,Nbands
-                            omegap=energy(ii,j)
-                            omegadp=energy(jj,k)
-                            omegatp=energy(ss,l)
-                            if ((omegap.ne.0).and.(omegadp.ne.0).and.(omegatp.ne.0)) then
-                               sigma=scalebroad*base_sigma(&
-                               velocity(jj,k,:)-velocity(ss,l,:))
-                               if ((list(ll).ne.jj .or. i.ne.k).and.(list(ll).ne.ss .or. i.ne.l).and.&
-                                  (ii.ne.jj .or. j.ne.k).and.(ii.ne.ss .or. j.ne.l) )then ! none of the two pairs can be the same
-                                  if (abs(omega+omegap-omegadp-omegatp).le.sigma) then
-                                     N_plusminus_count=N_plusminus_count+1
-                                     if (sigma.le.0.001) sigma=1/sqrt(Pi)
-                                     fBEprime=1.d0/(exp(hbar*omegap/Kb/T)-1.D0)
-                                     fBEdprime=1.d0/(exp(hbar*omegadp/Kb/T)-1.D0)
-                                     fBEtprime=1.d0/(exp(hbar*omegatp/Kb/T)-1.D0)
-                                     Indof2ndPhonon_plusminus(N_plusminus_count)=(ii-1)*Nbands+j
-                                     Indof3rdPhonon_plusminus(N_plusminus_count)=(jj-1)*Nbands+k
-                                     Indof4thPhonon_plusminus(N_plusminus_count)=(ss-1)*Nbands+l
-                                     fBEtprime=1.d0/(exp(hbar*omegatp/Kb/T)-1.D0)
-                                     WP4=(fBEprime*(1+fBEdprime)*(1+fBEtprime)-(1+fBEprime)*fBEdprime*fBEtprime)*&
-                                        exp(-(omega+omegap-omegadp-omegatp)**2/(sigma**2))/sigma/sqrt(Pi)/&
-                                        (omega*omegap*omegadp*omegatp)
-                                     if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0
-                                     WP4_plusminus=WP4_plusminus+WP4
-                                     Vp=Vp_pm(i,j,k,l,list(ll),ii,jj,ss,&
-                                                 realqprime,realqdprime,realqtprime,eigenvect,&
-                                                 Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
-                                     Gamma_plusminus(N_plusminus_count)=hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
-                                     Gamma_plusminus(N_plusminus_count)=Gamma_plusminus(N_plusminus_count)*3.37617087*1.d9/nptk/nptk
-                                  end if
+             qdprime=IJK(:,jj)
+             realqdprime=rq_all(:,jj)
+             qtprime=modulo(q+qprime-qdprime,ngrid)
+             ss=Index_N(qtprime(1),qtprime(2),qtprime(3))
+             if (ss.ge.jj) then
+             realqtprime=rq_all(:,ss)
+                do k=1,Nbands
+                   edp(k)=energy(jj,k)
+                end do
+                do l=1,Nbands
+                   etp(l)=energy(ss,l)
+                end do
+                do k=1,Nbands
+                   do l=1,Nbands
+                      ok_kl(k,l)=.false.
+                      sig_t(k,l)=-1.d0
+                      sig_use(k,l)=1.d0
+                      if ((edp(k).ne.0.d0).and.(etp(l).ne.0.d0)) then
+                         sigma=scalebroad*base_sigma(velocity(jj,k,:)-velocity(ss,l,:))
+                         sig_t(k,l)=sigma
+                         if (sigma.le.0.001) sigma=1/sqrt(Pi)
+                         sig_use(k,l)=sigma
+                         ok_kl(k,l)=(L0.ne.jj .or. i.ne.k).and.(L0.ne.ss .or. i.ne.l)
+                      end if
+                   end do
+                end do
+                do j=1,Nbands
+                   do k=1,Nbands
+                      ok_jk(j,k)=(ii.ne.jj .or. j.ne.k)
+                   end do
+                   do l=1,Nbands
+                      ok_jl(j,l)=(ii.ne.ss .or. j.ne.l)
+                   end do
+                end do
+                do j=1,Nbands
+                   omegap=ep(j)
+                   if (omegap.eq.0.d0) cycle
+                   fBEprime=fbe_all(ii,j)
+                   do k=1,Nbands
+                      omegadp=edp(k)
+                      fBEdprime=fbe_all(jj,k)
+                      lstart=1
+                      if(ss==jj) lstart=k
+                      do l=lstart,Nbands
+                         if (ok_kl(k,l).and.ok_jk(j,k).and.ok_jl(j,l)) then
+                            omegatp=etp(l)
+                            dE=omega+omegap-omegadp-omegatp
+                            if (abs(dE).le.sig_t(k,l)) then
+                               sigma=sig_use(k,l)
+                               N_plusminus_count=N_plusminus_count+1
+                               fBEtprime=fbe_all(ss,l)
+                               WP4=(fBEprime*(1+fBEdprime)*(1+fBEtprime)-(1+fBEprime)*fBEdprime*fBEtprime)*&
+                                  exp(-dE**2/(sigma**2))/sigma/sqrt(Pi)/(omega*omegap*omegadp*omegatp)
+                               if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0
+                               WP4_plusminus=WP4_plusminus+WP4
+                               Indof2ndPhonon_plusminus(N_plusminus_count)=(ii-1)*Nbands+j
+                               Indof3rdPhonon_plusminus(N_plusminus_count)=(jj-1)*Nbands+k
+                               Indof4thPhonon_plusminus(N_plusminus_count)=(ss-1)*Nbands+l
+                               if (WP4.eq.0.d0) then
+                                  Gamma_plusminus(N_plusminus_count)=0.d0
+                               else
+                                  Vp=Vp_pm(i,j,k,l,L0,ii,jj,ss,realqprime,realqdprime,realqtprime,eigenvect,&
+                                           Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
+                                  Gamma_plusminus(N_plusminus_count)=hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
+                                  Gamma_plusminus(N_plusminus_count)=Gamma_plusminus(N_plusminus_count)*3.37617087*1.d9/nptk/nptk
                                end if
                             end if
-                         end do
+                         end if
                       end do
                    end do
-                end if
-             end do
+                end do
+             end if
           end do
        end do
        WP4_plusminus=WP4_plusminus/nptk/nptk
@@ -3582,7 +3725,7 @@ module processes
        Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l,IJK,&
        Indof2ndPhonon_minusminus,Indof3rdPhonon_minusminus,Indof4thPhonon_minusminus,Gamma_minusminus,WP4_minusminus)
      implicit none
- 
+
      integer(kind=4),intent(in) :: mm,NList,List(Nlist),IJK(3,nptk),Ntri
      integer(kind=8), intent(in) :: N_minusminus
      integer(kind=4),intent(in) :: Index_i(Ntri),Index_j(Ntri),Index_k(Ntri),Index_l(Ntri)
@@ -3591,23 +3734,34 @@ module processes
      complex(kind=8),intent(in) :: eigenvect(nptk,Nbands,Nbands)
      integer(kind=8),intent(out) :: Indof2ndPhonon_minusminus(N_minusminus),Indof3rdPhonon_minusminus(N_minusminus),Indof4thPhonon_minusminus(N_minusminus)
      real(kind=8),intent(out) :: Gamma_minusminus(N_minusminus),WP4_minusminus
- 
+
      integer(kind=4) :: q(3),qprime(3),qdprime(3),qtprime(3),i,j,k,l
      integer(kind=8) :: N_minusminus_count
      integer(kind=4) :: Index_N(0:(Ngrid(1)-1),0:(Ngrid(2)-1),0:(Ngrid(3)-1))
-     integer(kind=4) :: ii,jj,kk,ll,ss,startbranch
+     integer(kind=4) :: ii,jj,kk,ll,ss,startbranch,startbranch1,lstart
      real(kind=8) :: sigma
      real(kind=8) :: fBEprime,fBEdprime,fBEtprime
      real(kind=8) :: omega,omegap,omegadp,omegatp
      real(kind=8) :: realqprime(3),realqdprime(3),realqtprime(3)
      real(kind=8) :: WP4
      complex(kind=8) :: Vp
- 
+     real(kind=8) :: sig_t(Nbands,Nbands),sig_use(Nbands,Nbands)
+     real(kind=8) :: ep(Nbands),edp(Nbands),etp(Nbands),dE
+     real(kind=8) :: rq_all(3,nptk),fbe_all(nptk,Nbands)
+
      do ii=0,Ngrid(1)-1        ! G1 direction
         do jj=0,Ngrid(2)-1     ! G2 direction
            do kk=0,Ngrid(3)-1  ! G3 direction
               Index_N(ii,jj,kk)=(kk*Ngrid(2)+jj)*Ngrid(1)+ii+1
            end do
+        end do
+     end do
+     do ii=1,nptk
+        rq_all(:,ii)=matmul(rlattvec,IJK(:,ii)/dble(ngrid))
+     end do
+     do j=1,Nbands
+        do ii=1,nptk
+           fbe_all(ii,j)=1.d0/(exp(hbar*energy(ii,j)/Kb/T)-1.D0)
         end do
      end do
      N_minusminus_count=0
@@ -3616,58 +3770,76 @@ module processes
      ll=int((mm-1)/Nbands)+1
      q=IJK(:,list(ll))
      omega=energy(list(ll),i)
-     ! Loop over all processes, detecting those that are allowed and
-     ! computing their amplitudes.
      if (omega.ne.0) then
        do ii=1,nptk
+          qprime=IJK(:,ii)
+          realqprime=rq_all(:,ii)
+          do j=1,Nbands
+             ep(j)=energy(ii,j)
+          end do
           do jj=ii,nptk
-             do ss=jj,nptk
-                qprime=IJK(:,ii)
-                realqprime=matmul(rlattvec,qprime/dble(ngrid))
-                qdprime=IJK(:,jj)
-                realqdprime=matmul(rlattvec,qdprime/dble(ngrid))
-                qtprime=IJK(:,ss)
-                realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
-                if (all(qtprime.eq.modulo(q-qprime-qdprime,ngrid))) then
-                   do j=1,Nbands
-                      startbranch=1
-                      if(jj==ii) startbranch=j
-                      do k=startbranch,Nbands
-                         startbranch=1
-                         if(ss==jj) startbranch=k
-                         do l=startbranch,Nbands
-                            omegap=energy(ii,j)
-                            omegadp=energy(jj,k)
-                            omegatp=energy(ss,l)
-                            if ((omegap.ne.0).and.(omegadp.ne.0).and.(omegatp.ne.0)) then
-                               sigma=scalebroad*base_sigma(&
-                               velocity(jj,k,:)-velocity(ss,l,:))
-                               if (abs(omega-omegap-omegadp-omegatp).le.sigma) then
-                                  N_minusminus_count=N_minusminus_count+1
-                                  if (sigma.le.0.001) sigma=1/sqrt(Pi)
-                                  fBEprime=1.d0/(exp(hbar*omegap/Kb/T)-1.D0)
-                                  fBEdprime=1.d0/(exp(hbar*omegadp/Kb/T)-1.D0)
-                                  fBEtprime=1.d0/(exp(hbar*omegatp/Kb/T)-1.D0)
-                                  Indof2ndPhonon_minusminus(N_minusminus_count)=(ii-1)*Nbands+j
-                                  Indof3rdPhonon_minusminus(N_minusminus_count)=(jj-1)*Nbands+k
-                                  Indof4thPhonon_minusminus(N_minusminus_count)=(ss-1)*Nbands+l
-                                  WP4=((1+fBEprime)*(1+fBEdprime)*(1+fBEtprime)-fBEprime*fBEdprime*fBEtprime)*&
-                                     exp(-(omega-omegap-omegadp-omegatp)**2/(sigma**2))/sigma/sqrt(Pi)/&
-                                     (omega*omegap*omegadp*omegatp)
-                                  if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0
-                                  WP4_minusminus=WP4_minusminus+WP4
-                                  Vp=Vp_mm(i,j,k,l,list(ll),ii,jj,ss,&
-                                           realqprime,realqdprime,realqtprime,eigenvect,&
-                                           Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
-                                  Gamma_minusminus(N_minusminus_count)=hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
-                                  Gamma_minusminus(N_minusminus_count)=Gamma_minusminus(N_minusminus_count)*3.37617087*1.d9/nptk/nptk
-                               end if
+             qdprime=IJK(:,jj)
+             realqdprime=rq_all(:,jj)
+             qtprime=modulo(q-qprime-qdprime,ngrid)
+             ss=Index_N(qtprime(1),qtprime(2),qtprime(3))
+             if (ss.ge.jj) then
+             realqtprime=rq_all(:,ss)
+                do k=1,Nbands
+                   edp(k)=energy(jj,k)
+                end do
+                do l=1,Nbands
+                   etp(l)=energy(ss,l)
+                end do
+                do k=1,Nbands
+                   do l=1,Nbands
+                      sig_t(k,l)=-1.d0
+                      sig_use(k,l)=1.d0
+                      if ((edp(k).ne.0.d0).and.(etp(l).ne.0.d0)) then
+                         sigma=scalebroad*base_sigma(velocity(jj,k,:)-velocity(ss,l,:))
+                         sig_t(k,l)=sigma
+                         if (sigma.le.0.001) sigma=1/sqrt(Pi)
+                         sig_use(k,l)=sigma
+                      end if
+                   end do
+                end do
+                do j=1,Nbands
+                   omegap=ep(j)
+                   if (omegap.eq.0.d0) cycle
+                   startbranch=1
+                   if(jj==ii) startbranch=j
+                   fBEprime=fbe_all(ii,j)
+                   do k=startbranch,Nbands
+                      omegadp=edp(k)
+                      fBEdprime=fbe_all(jj,k)
+                      startbranch1=1
+                      if(ss==jj) startbranch1=k
+                      do l=startbranch1,Nbands
+                         omegatp=etp(l)
+                         dE=omega-omegap-omegadp-omegatp
+                         if (abs(dE).le.sig_t(k,l)) then
+                            sigma=sig_use(k,l)
+                            N_minusminus_count=N_minusminus_count+1
+                            fBEtprime=fbe_all(ss,l)
+                            WP4=((1+fBEprime)*(1+fBEdprime)*(1+fBEtprime)-fBEprime*fBEdprime*fBEtprime)*&
+                                 exp(-dE**2/(sigma**2))/sigma/sqrt(Pi)/(omega*omegap*omegadp*omegatp)
+                            if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0
+                            WP4_minusminus=WP4_minusminus+WP4
+                            Indof2ndPhonon_minusminus(N_minusminus_count)=(ii-1)*Nbands+j
+                            Indof3rdPhonon_minusminus(N_minusminus_count)=(jj-1)*Nbands+k
+                            Indof4thPhonon_minusminus(N_minusminus_count)=(ss-1)*Nbands+l
+                            if (WP4.eq.0.d0) then
+                               Gamma_minusminus(N_minusminus_count)=0.d0
+                            else
+                               Vp=Vp_mm(i,j,k,l,list(ll),ii,jj,ss,realqprime,realqdprime,realqtprime,eigenvect,&
+                                        Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
+                               Gamma_minusminus(N_minusminus_count)=hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
+                               Gamma_minusminus(N_minusminus_count)=Gamma_minusminus(N_minusminus_count)*3.37617087*1.d9/nptk/nptk
                             end if
-                         end do
+                         end if
                       end do
                    end do
-                end if
-             end do
+                end do
+             end if
           end do
        end do
        WP4_minusminus=WP4_minusminus/nptk/nptk
@@ -3952,308 +4124,478 @@ module processes
  
  
    ! RTA-only version of 4ph ++ process, Ind_plusplus; Avoid double counting
+#ifdef USE_RUST_VP
+   ! Flush a buffered batch of 4ph matrix elements and accumulate Gamma in
+   ! the exact discovery order (identical summation order to scalar loops).
+   subroutine flush_vp4_batch(mode,nbuf,i,q0,jkl_buf,qqq_buf,rqp_buf,rqd_buf,rqt_buf,wp4c_buf,eigenvect,Gamma_acc)
+     implicit none
+     integer(kind=4),intent(in) :: mode,nbuf,i,q0
+     integer(kind=4),intent(in) :: jkl_buf(3,*),qqq_buf(3,*)
+     real(kind=8),intent(in) :: rqp_buf(3,*),rqd_buf(3,*),rqt_buf(3,*),wp4c_buf(*)
+     complex(kind=8),intent(in) :: eigenvect(nptk,Nbands,Nbands)
+     real(kind=8),intent(inout) :: Gamma_acc
+     real(kind=8) :: vp_out(2,nbuf)
+     complex(kind=8) :: Vp
+     integer(kind=4) :: m
+
+     if (nbuf.le.0) return
+     call rust_vp4_batch(nbuf,mode,i,q0,jkl_buf,qqq_buf,rqp_buf,rqd_buf,rqt_buf,eigenvect,vp_out)
+     do m=1,nbuf
+        Vp=cmplx(vp_out(1,m),vp_out(2,m),kind=8)
+        Gamma_acc=Gamma_acc+wp4c_buf(m)*abs(Vp)**2
+     end do
+   end subroutine flush_vp4_batch
+#endif
+
    subroutine RTA_plusplus(mm,energy,velocity,eigenvect,Nlist,List,&
        Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l,IJK,&
        Gamma_plusplus,WP4_plusplus)
      implicit none
- 
+
      integer(kind=4),intent(in) :: mm,NList,List(Nlist),IJK(3,nptk),Ntri
      integer(kind=4),intent(in) :: Index_i(Ntri),Index_j(Ntri),Index_k(Ntri),Index_l(Ntri)
      real(kind=8),intent(in) :: energy(nptk,Nbands),velocity(nptk,Nbands,3)
      real(kind=8),intent(in) :: Phi(3,3,3,3,Ntri),R_j(3,Ntri),R_k(3,Ntri),R_l(3,Ntri)
      complex(kind=8),intent(in) :: eigenvect(nptk,Nbands,Nbands)
      real(kind=8),intent(out) :: Gamma_plusplus,WP4_plusplus
- 
+
      integer(kind=4) :: q(3),qprime(3),qdprime(3),qtprime(3),i,j,k,l
      integer(kind=4) :: Index_N(0:(Ngrid(1)-1),0:(Ngrid(2)-1),0:(Ngrid(3)-1))
-     integer(kind=4) :: ii,jj,kk,ll,ss,startbranch
+     integer(kind=4) :: ii,jj,kk,ll,ss,startbranch,lstart
      real(kind=8) :: sigma
      real(kind=8) :: fBEprime,fBEdprime,fBEtprime
      real(kind=8) :: omega,omegap,omegadp,omegatp
      real(kind=8) :: realq(3),realqprime(3),realqdprime(3),realqtprime(3)
      real(kind=8) :: WP4
      complex(kind=8) :: Vp
- 
+     real(kind=8) :: sig_t(Nbands,Nbands),sig_use(Nbands,Nbands)
+     real(kind=8) :: ep(Nbands),edp(Nbands),etp(Nbands),dE
+     real(kind=8) :: rq_all(3,nptk),fbe_all(nptk,Nbands)
+
+#ifdef USE_RUST_VP
+     integer(kind=4),parameter :: VPB=1024
+     integer(kind=4) :: nbuf
+     integer(kind=4) :: jkl_buf(3,VPB),qqq_buf(3,VPB)
+     real(kind=8) :: rqp_buf(3,VPB),rqd_buf(3,VPB),rqt_buf(3,VPB),wp4c_buf(VPB)
+#endif
+
      Gamma_plusplus=0.d00
      WP4_plusplus=0.d00
      do ii=0,Ngrid(1)-1
         do jj=0,Ngrid(2)-1
            do kk=0,Ngrid(3)-1
-             Index_N(ii,jj,kk)=(kk*Ngrid(2)+jj)*Ngrid(1)+ii+1
+              Index_N(ii,jj,kk)=(kk*Ngrid(2)+jj)*Ngrid(1)+ii+1
            end do
+        end do
+     end do
+     do ii=1,nptk
+        rq_all(:,ii)=matmul(rlattvec,IJK(:,ii)/dble(ngrid))
+     end do
+     do j=1,Nbands
+        do ii=1,nptk
+           fbe_all(ii,j)=1.d0/(exp(hbar*energy(ii,j)/Kb/T)-1.D0)
         end do
      end do
      i=modulo(mm-1,Nbands)+1
      ll=int((mm-1)/Nbands)+1
      q=IJK(:,list(ll))
-     realq=matmul(rlattvec,q/dble(ngrid))
      omega=energy(list(ll),i)
- 
+     realq=matmul(rlattvec,q/dble(ngrid))
+#ifdef USE_RUST_VP
+     nbuf=0
+#endif
      if (omega.ne.0) then
        do ii=1,nptk
+          qprime=IJK(:,ii)
+          realqprime=rq_all(:,ii)
+          do j=1,Nbands
+             ep(j)=energy(ii,j)
+          end do
           do jj=ii,nptk
-             ! do ss=1,nptk
-                qprime=IJK(:,ii)
-                realqprime=matmul(rlattvec,qprime/dble(ngrid))
-                qdprime=IJK(:,jj)
-                realqdprime=matmul(rlattvec,qdprime/dble(ngrid))
-                ! ----------- fix -----------
-                qtprime=modulo(q+qprime+qdprime,ngrid)
-                realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
-                ss=Index_N(qtprime(1),qtprime(2),qtprime(3)) ! Instead of iteration, calculate momentem ss from other phonons can have higher efficiency.
-                ! ----------- end fix -----------
-                ! qtprime=IJK(:,ss)
-                ! realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
-                if (ss.ge.1) then
-                   ! if (all(qtprime.eq.modulo(q+qprime+qdprime,ngrid))) then
-                      do j=1,Nbands
-                         startbranch=1
-                         if(jj==ii) startbranch=j
-                         do k=startbranch,Nbands
-                            do l=1,Nbands
-                               omegap=energy(ii,j)
-                               omegadp=energy(jj,k)
-                               omegatp=energy(ss,l)
-                               if ((omegap.ne.0).and.(omegadp.ne.0).and.(omegatp.ne.0)) then
-                                  sigma=scalebroad*base_sigma(&
-                                  -velocity(jj,k,:)+velocity(ss,l,:))
-                                  if (abs(omega+omegap+omegadp-omegatp).le.sigma) then
-                                     if (sigma.le.0.001) sigma=1/sqrt(Pi)
-                                     fBEprime=1.d0/(exp(hbar*omegap/Kb/T)-1.D0)
-                                     fBEdprime=1.d0/(exp(hbar*omegadp/Kb/T)-1.D0)
-                                     fBEtprime=1.d0/(exp(hbar*omegatp/Kb/T)-1.D0)
-                                     WP4=(fBEprime*fBEdprime*(1+fBEtprime)-(1+fBEprime)*(1+fBEdprime)*fBEtprime)*&
-                                        exp(-(omega+omegap+omegadp-omegatp)**2/(sigma**2))/sigma/sqrt(Pi)/&
-                                        (omega*omegap*omegadp*omegatp)
-                                     if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0
-                                     WP4_plusplus=WP4_plusplus+WP4
-                                     if (.not.onlyharmonic) then
-                                        Vp=Vp_pp(i,j,k,l,list(ll),ii,jj,ss,&
-                                                 realqprime,realqdprime,realqtprime,eigenvect,&
-                                                 Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
-                                        Gamma_plusplus=Gamma_plusplus+hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
-                                     end if
-                                  end if
-                               end if
-                            end do
-                         end do
-                      end do
-                   ! end if
-                end if ! greater equal than 1
-             ! end do
+             qdprime=IJK(:,jj)
+             realqdprime=rq_all(:,jj)
+             qtprime=modulo(q+qprime+qdprime,ngrid)
+             ss=Index_N(qtprime(1),qtprime(2),qtprime(3))
+
+             realqtprime=rq_all(:,ss)
+             do k=1,Nbands
+                edp(k)=energy(jj,k)
+             end do
+             do l=1,Nbands
+                etp(l)=energy(ss,l)
+             end do
+                do k=1,Nbands
+                   do l=1,Nbands
+                      sig_t(k,l)=-1.d0
+                      sig_use(k,l)=1.d0
+                      if ((edp(k).ne.0.d0).and.(etp(l).ne.0.d0)) then
+                         sigma=scalebroad*base_sigma(-velocity(jj,k,:)+velocity(ss,l,:))
+                         sig_t(k,l)=sigma
+                         if (sigma.le.0.001) sigma=1/sqrt(Pi)
+                         sig_use(k,l)=sigma
+                      end if
+                   end do
+                end do
+             do j=1,Nbands
+                omegap=ep(j)
+                if (omegap.eq.0.d0) cycle
+                startbranch=1
+                if(jj==ii) startbranch=j
+                fBEprime=fbe_all(ii,j)
+                do k=startbranch,Nbands
+                   omegadp=edp(k)
+                   fBEdprime=fbe_all(jj,k)
+                   do l=1,Nbands
+                           omegatp=etp(l)
+                           dE=omega+omegap+omegadp-omegatp
+                           if (abs(dE).le.sig_t(k,l)) then
+                              sigma=sig_use(k,l)
+                              fBEtprime=fbe_all(ss,l)
+                              WP4=(fBEprime*fBEdprime*(1+fBEtprime)-(1+fBEprime)*(1+fBEdprime)*fBEtprime)*&
+                                 exp(-dE**2/(sigma**2))/sigma/sqrt(Pi)/(omega*omegap*omegadp*omegatp)
+                              if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0
+                              WP4_plusplus=WP4_plusplus+WP4
+                              if (.not.onlyharmonic .and. WP4.ne.0.d0) then
+#ifdef USE_RUST_VP
+                                 nbuf=nbuf+1
+                                 jkl_buf(1,nbuf)=j; jkl_buf(2,nbuf)=k; jkl_buf(3,nbuf)=l
+                                 qqq_buf(1,nbuf)=ii; qqq_buf(2,nbuf)=jj; qqq_buf(3,nbuf)=ss
+                                 rqp_buf(:,nbuf)=realqprime; rqd_buf(:,nbuf)=realqdprime; rqt_buf(:,nbuf)=realqtprime
+                                 wp4c_buf(nbuf)=hbarp*hbarp*pi/8.d0*WP4
+                                 if (nbuf.eq.VPB) then
+                                    call flush_vp4_batch(0,nbuf,i,list(ll),jkl_buf,qqq_buf,rqp_buf,rqd_buf,&
+               rqt_buf,wp4c_buf,eigenvect,Gamma_plusplus)
+                                    nbuf=0
+                                 end if
+#else
+                                 Vp=Vp_pp(i,j,k,l,list(ll),ii,jj,ss,realqprime,realqdprime,realqtprime,eigenvect,&
+                                          Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
+                                 Gamma_plusplus=Gamma_plusplus+hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
+#endif
+                              end if
+                           end if
+                   end do
+                end do
+             end do
+
           end do
        end do
+#ifdef USE_RUST_VP
+       if (nbuf.gt.0) then
+          call flush_vp4_batch(0,nbuf,i,list(ll),jkl_buf,qqq_buf,rqp_buf,rqd_buf,&
+               rqt_buf,wp4c_buf,eigenvect,Gamma_plusplus)
+       end if
+#endif
        WP4_plusplus=WP4_plusplus/nptk/nptk
      end if
-     ! converting to THz
      Gamma_plusplus=Gamma_plusplus*3.37617087*1.d9/nptk/nptk
- 
-   end subroutine
+   end subroutine RTA_plusplus
  
    ! RTA-only version of 4ph +- process, Ind_plusminus
    subroutine RTA_plusminus(mm,energy,velocity,eigenvect,Nlist,List,&
        Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l,IJK,&
        Gamma_plusminus,WP4_plusminus)
      implicit none
- 
+
      integer(kind=4),intent(in) :: mm,NList,List(Nlist),IJK(3,nptk),Ntri
      integer(kind=4),intent(in) :: Index_i(Ntri),Index_j(Ntri),Index_k(Ntri),Index_l(Ntri)
      real(kind=8),intent(in) :: energy(nptk,Nbands),velocity(nptk,Nbands,3)
      real(kind=8),intent(in) :: Phi(3,3,3,3,Ntri),R_j(3,Ntri),R_k(3,Ntri),R_l(3,Ntri)
      complex(kind=8),intent(in) :: eigenvect(nptk,Nbands,Nbands)
      real(kind=8),intent(out) :: Gamma_plusminus,WP4_plusminus
- 
+
      integer(kind=4) :: q(3),qprime(3),qdprime(3),qtprime(3),i,j,k,l
      integer(kind=4) :: Index_N(0:(Ngrid(1)-1),0:(Ngrid(2)-1),0:(Ngrid(3)-1))
-     integer(kind=4) :: ii,jj,kk,ll,ss,startbranch
+     integer(kind=4) :: ii,jj,kk,ll,ss,startbranch,lstart
      real(kind=8) :: sigma
      real(kind=8) :: fBEprime,fBEdprime,fBEtprime
      real(kind=8) :: omega,omegap,omegadp,omegatp
      real(kind=8) :: realq(3),realqprime(3),realqdprime(3),realqtprime(3)
      real(kind=8) :: WP4
      complex(kind=8) :: Vp
- 
+     real(kind=8) :: sig_t(Nbands,Nbands),sig_use(Nbands,Nbands)
+     real(kind=8) :: ep(Nbands),edp(Nbands),etp(Nbands),dE
+     real(kind=8) :: rq_all(3,nptk),fbe_all(nptk,Nbands)
+logical :: ok_kl(Nbands,Nbands),ok_jk(Nbands,Nbands),ok_jl(Nbands,Nbands)
+     integer(kind=4) :: L0
+#ifdef USE_RUST_VP
+     integer(kind=4),parameter :: VPB=1024
+     integer(kind=4) :: nbuf
+     integer(kind=4) :: jkl_buf(3,VPB),qqq_buf(3,VPB)
+     real(kind=8) :: rqp_buf(3,VPB),rqd_buf(3,VPB),rqt_buf(3,VPB),wp4c_buf(VPB)
+#endif
+
      Gamma_plusminus=0.d00
      WP4_plusminus=0.d00
      do ii=0,Ngrid(1)-1
         do jj=0,Ngrid(2)-1
            do kk=0,Ngrid(3)-1
-             Index_N(ii,jj,kk)=(kk*Ngrid(2)+jj)*Ngrid(1)+ii+1
+              Index_N(ii,jj,kk)=(kk*Ngrid(2)+jj)*Ngrid(1)+ii+1
            end do
+        end do
+     end do
+     do ii=1,nptk
+        rq_all(:,ii)=matmul(rlattvec,IJK(:,ii)/dble(ngrid))
+     end do
+     do j=1,Nbands
+        do ii=1,nptk
+           fbe_all(ii,j)=1.d0/(exp(hbar*energy(ii,j)/Kb/T)-1.D0)
         end do
      end do
      i=modulo(mm-1,Nbands)+1
      ll=int((mm-1)/Nbands)+1
-     q=IJK(:,list(ll))
+     L0=list(ll)
+     q=IJK(:,L0)
+     omega=energy(L0,i)
      realq=matmul(rlattvec,q/dble(ngrid))
-     omega=energy(list(ll),i)
- 
+#ifdef USE_RUST_VP
+     nbuf=0
+#endif
      if (omega.ne.0) then
        do ii=1,nptk
+          qprime=IJK(:,ii)
+          realqprime=rq_all(:,ii)
+          do j=1,Nbands
+             ep(j)=energy(ii,j)
+          end do
           do jj=1,nptk
-             ! do ss=jj,nptk
-                qprime=IJK(:,ii)
-                realqprime=matmul(rlattvec,qprime/dble(ngrid))
-                qdprime=IJK(:,jj)
-                realqdprime=matmul(rlattvec,qdprime/dble(ngrid))
-                ! ----------- fix -----------
-                qtprime=modulo(q+qprime-qdprime,ngrid)
-                realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
-                ss=Index_N(qtprime(1),qtprime(2),qtprime(3)) ! Instead of iteration, calculate momentem ss from other phonons can have higher efficiency.
-                ! ----------- end fix -----------
-                ! qtprime=IJK(:,ss)
-                ! realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
-                if (ss.ge.jj) then
-                   ! if (all(qtprime.eq.modulo(q+qprime-qdprime,ngrid))) then
-                      do j=1,Nbands
-                         do k=1,Nbands
-                            startbranch=1
-                            if(ss==jj) startbranch=k
-                            do l=startbranch,Nbands
-                               omegap=energy(ii,j)
-                               omegadp=energy(jj,k)
-                               omegatp=energy(ss,l)
-                               if ((omegap.ne.0).and.(omegadp.ne.0).and.(omegatp.ne.0)) then
-                                  sigma=scalebroad*base_sigma(&
-                                  velocity(jj,k,:)-velocity(ss,l,:))
-                                  if ((list(ll).ne.jj .or. i.ne.k).and.(list(ll).ne.ss .or. i.ne.l).and.&
-                                     (ii.ne.jj .or. j.ne.k).and.(ii.ne.ss .or. j.ne.l) )then ! none of the two pairs can be the same
-                                     if (abs(omega+omegap-omegadp-omegatp).le.sigma) then
-                                        if (sigma.le.0.001) sigma=1/sqrt(Pi)
-                                        fBEprime=1.d0/(exp(hbar*omegap/Kb/T)-1.D0)
-                                        fBEdprime=1.d0/(exp(hbar*omegadp/Kb/T)-1.D0)
-                                        fBEtprime=1.d0/(exp(hbar*omegatp/Kb/T)-1.D0)
-                                        WP4=(fBEprime*(1+fBEdprime)*(1+fBEtprime)-(1+fBEprime)*fBEdprime*fBEtprime)*&
-                                           exp(-(omega+omegap-omegadp-omegatp)**2/(sigma**2))/sigma/sqrt(Pi)/&
-                                           (omega*omegap*omegadp*omegatp)
-                                        if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0
-                                        WP4_plusminus=WP4_plusminus+WP4
-                                        if (.not.onlyharmonic) then
-                                           Vp=Vp_pm(i,j,k,l,list(ll),ii,jj,ss,&
-                                                    realqprime,realqdprime,realqtprime,eigenvect,&
-                                                    Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
-                                           Gamma_plusminus=Gamma_plusminus+hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
-                                        end if
-                                     end if
-                                  end if
-                               end if
-                            end do
-                         end do
-                      end do
-                   ! end if
-                end if ! greater equal than jj
-             ! end do
+             qdprime=IJK(:,jj)
+             realqdprime=rq_all(:,jj)
+             qtprime=modulo(q+qprime-qdprime,ngrid)
+             ss=Index_N(qtprime(1),qtprime(2),qtprime(3))
+             if (ss.ge.jj) then
+             realqtprime=rq_all(:,ss)
+             do k=1,Nbands
+                edp(k)=energy(jj,k)
+             end do
+             do l=1,Nbands
+                etp(l)=energy(ss,l)
+             end do
+                do k=1,Nbands
+                   do l=1,Nbands
+                      ok_kl(k,l)=.false.
+                      sig_t(k,l)=-1.d0
+                      sig_use(k,l)=1.d0
+                      if ((edp(k).ne.0.d0).and.(etp(l).ne.0.d0)) then
+                         sigma=scalebroad*base_sigma(velocity(jj,k,:)-velocity(ss,l,:))
+                         sig_t(k,l)=sigma
+                         if (sigma.le.0.001) sigma=1/sqrt(Pi)
+                         sig_use(k,l)=sigma
+                         ok_kl(k,l)=(L0.ne.jj .or. i.ne.k).and.(L0.ne.ss .or. i.ne.l)
+                      end if
+                   end do
+                end do
+                do j=1,Nbands
+                   do k=1,Nbands
+                      ok_jk(j,k)=(ii.ne.jj .or. j.ne.k)
+                   end do
+                   do l=1,Nbands
+                      ok_jl(j,l)=(ii.ne.ss .or. j.ne.l)
+                   end do
+                end do
+             do j=1,Nbands
+                omegap=ep(j)
+                if (omegap.eq.0.d0) cycle
+                fBEprime=fbe_all(ii,j)
+                do k=1,Nbands
+                   omegadp=edp(k)
+                   fBEdprime=fbe_all(jj,k)
+                   lstart=1
+                   if(ss==jj) lstart=k
+                   do l=lstart,Nbands
+                           if (ok_kl(k,l).and.ok_jk(j,k).and.ok_jl(j,l)) then
+                              omegatp=etp(l)
+                              dE=omega+omegap-omegadp-omegatp
+                              if (abs(dE).le.sig_t(k,l)) then
+                                 sigma=sig_use(k,l)
+                                 fBEtprime=fbe_all(ss,l)
+                                 WP4=(fBEprime*(1+fBEdprime)*(1+fBEtprime)-(1+fBEprime)*fBEdprime*fBEtprime)*&
+                                    exp(-dE**2/(sigma**2))/sigma/sqrt(Pi)/(omega*omegap*omegadp*omegatp)
+                                 if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0
+                                 WP4_plusminus=WP4_plusminus+WP4
+                                 if (.not.onlyharmonic .and. WP4.ne.0.d0) then
+#ifdef USE_RUST_VP
+                                    nbuf=nbuf+1
+                                    jkl_buf(1,nbuf)=j; jkl_buf(2,nbuf)=k; jkl_buf(3,nbuf)=l
+                                    qqq_buf(1,nbuf)=ii; qqq_buf(2,nbuf)=jj; qqq_buf(3,nbuf)=ss
+                                    rqp_buf(:,nbuf)=realqprime; rqd_buf(:,nbuf)=realqdprime; rqt_buf(:,nbuf)=realqtprime
+                                    wp4c_buf(nbuf)=hbarp*hbarp*pi/8.d0*WP4
+                                    if (nbuf.eq.VPB) then
+                                       call flush_vp4_batch(1,nbuf,i,L0,jkl_buf,qqq_buf,rqp_buf,rqd_buf,&
+               rqt_buf,wp4c_buf,eigenvect,Gamma_plusminus)
+                                       nbuf=0
+                                    end if
+#else
+                                    Vp=Vp_pm(i,j,k,l,L0,ii,jj,ss,realqprime,realqdprime,realqtprime,eigenvect,&
+                                             Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
+                                    Gamma_plusminus=Gamma_plusminus+hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
+#endif
+                                 end if
+                              end if
+                           end if
+                   end do
+                end do
+             end do
+             end if
           end do
        end do
+#ifdef USE_RUST_VP
+       if (nbuf.gt.0) then
+          call flush_vp4_batch(1,nbuf,i,L0,jkl_buf,qqq_buf,rqp_buf,rqd_buf,&
+               rqt_buf,wp4c_buf,eigenvect,Gamma_plusminus)
+       end if
+#endif
        WP4_plusminus=WP4_plusminus/nptk/nptk
      end if
-     
-     ! converting to THz
      Gamma_plusminus=Gamma_plusminus*3.37617087*1.d9/nptk/nptk
- 
-   end subroutine
+   end subroutine RTA_plusminus
  
    ! RTA-only version of 4ph -- process, Ind_minusminus
    subroutine RTA_minusminus(mm,energy,velocity,eigenvect,Nlist,List,&
        Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l,IJK,&
        Gamma_minusminus,WP4_minusminus)
      implicit none
- 
+
      integer(kind=4),intent(in) :: mm,NList,List(Nlist),IJK(3,nptk),Ntri
      integer(kind=4),intent(in) :: Index_i(Ntri),Index_j(Ntri),Index_k(Ntri),Index_l(Ntri)
      real(kind=8),intent(in) :: energy(nptk,Nbands),velocity(nptk,Nbands,3)
      real(kind=8),intent(in) :: Phi(3,3,3,3,Ntri),R_j(3,Ntri),R_k(3,Ntri),R_l(3,Ntri)
      complex(kind=8),intent(in) :: eigenvect(nptk,Nbands,Nbands)
      real(kind=8),intent(out) :: Gamma_minusminus,WP4_minusminus
- 
+
      integer(kind=4) :: q(3),qprime(3),qdprime(3),qtprime(3),i,j,k,l
      integer(kind=4) :: Index_N(0:(Ngrid(1)-1),0:(Ngrid(2)-1),0:(Ngrid(3)-1))
-     integer(kind=4) :: ii,jj,kk,ll,ss,startbranch
+     integer(kind=4) :: ii,jj,kk,ll,ss,startbranch,lstart
      real(kind=8) :: sigma
      real(kind=8) :: fBEprime,fBEdprime,fBEtprime
      real(kind=8) :: omega,omegap,omegadp,omegatp
      real(kind=8) :: realq(3),realqprime(3),realqdprime(3),realqtprime(3)
      real(kind=8) :: WP4
      complex(kind=8) :: Vp
- 
+     real(kind=8) :: sig_t(Nbands,Nbands),sig_use(Nbands,Nbands)
+     real(kind=8) :: ep(Nbands),edp(Nbands),etp(Nbands),dE
+     real(kind=8) :: rq_all(3,nptk),fbe_all(nptk,Nbands)
+
+#ifdef USE_RUST_VP
+     integer(kind=4),parameter :: VPB=1024
+     integer(kind=4) :: nbuf
+     integer(kind=4) :: jkl_buf(3,VPB),qqq_buf(3,VPB)
+     real(kind=8) :: rqp_buf(3,VPB),rqd_buf(3,VPB),rqt_buf(3,VPB),wp4c_buf(VPB)
+#endif
+
      Gamma_minusminus=0.d00
      WP4_minusminus=0.d00
      do ii=0,Ngrid(1)-1
         do jj=0,Ngrid(2)-1
            do kk=0,Ngrid(3)-1
-             Index_N(ii,jj,kk)=(kk*Ngrid(2)+jj)*Ngrid(1)+ii+1
+              Index_N(ii,jj,kk)=(kk*Ngrid(2)+jj)*Ngrid(1)+ii+1
            end do
+        end do
+     end do
+     do ii=1,nptk
+        rq_all(:,ii)=matmul(rlattvec,IJK(:,ii)/dble(ngrid))
+     end do
+     do j=1,Nbands
+        do ii=1,nptk
+           fbe_all(ii,j)=1.d0/(exp(hbar*energy(ii,j)/Kb/T)-1.D0)
         end do
      end do
      i=modulo(mm-1,Nbands)+1
      ll=int((mm-1)/Nbands)+1
      q=IJK(:,list(ll))
-     realq=matmul(rlattvec,q/dble(ngrid))
      omega=energy(list(ll),i)
- 
+     realq=matmul(rlattvec,q/dble(ngrid))
+#ifdef USE_RUST_VP
+     nbuf=0
+#endif
      if (omega.ne.0) then
        do ii=1,nptk
+          qprime=IJK(:,ii)
+          realqprime=rq_all(:,ii)
+          do j=1,Nbands
+             ep(j)=energy(ii,j)
+          end do
           do jj=ii,nptk
-             ! do ss=jj,nptk
-                qprime=IJK(:,ii)
-                realqprime=matmul(rlattvec,qprime/dble(ngrid))
-                qdprime=IJK(:,jj)
-                realqdprime=matmul(rlattvec,qdprime/dble(ngrid))
-                ! ----------- fix -----------
-                qtprime=modulo(q-qprime-qdprime,ngrid)
-                realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
-                ss=Index_N(qtprime(1),qtprime(2),qtprime(3)) ! Instead of iteration, calculate momentem ss from other phonons can have higher efficiency.
-                ! ----------- end fix -----------
-                ! qtprime=IJK(:,ss)
-                ! realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
-                if (ss.ge.jj) then
-                   ! if (all(qtprime.eq.modulo(q-qprime-qdprime,ngrid))) then
-                      do j=1,Nbands
-                         startbranch=1
-                         if(jj==ii) startbranch=j
-                         do k=startbranch,Nbands
-                            startbranch=1
-                            if(ss==jj) startbranch=k
-                            do l=startbranch,Nbands
-                               omegap=energy(ii,j)
-                               omegadp=energy(jj,k)
-                               omegatp=energy(ss,l)
-                               if ((omegap.ne.0).and.(omegadp.ne.0).and.(omegatp.ne.0)) then
-                                  sigma=scalebroad*base_sigma(&
-                                  velocity(jj,k,:)-velocity(ss,l,:))
-                                  if (abs(omega-omegap-omegadp-omegatp).le.sigma) then
-                                     if (sigma.le.0.001) sigma=1/sqrt(Pi)
-                                     fBEprime=1.d0/(exp(hbar*omegap/Kb/T)-1.D0)
-                                     fBEdprime=1.d0/(exp(hbar*omegadp/Kb/T)-1.D0)
-                                     fBEtprime=1.d0/(exp(hbar*omegatp/Kb/T)-1.D0)
-                                     WP4=((1+fBEprime)*(1+fBEdprime)*(1+fBEtprime)-fBEprime*fBEdprime*fBEtprime)*&
-                                        exp(-(omega-omegap-omegadp-omegatp)**2/(sigma**2))/sigma/sqrt(Pi)/&
-                                        (omega*omegap*omegadp*omegatp)
-                                     if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0
-                                     WP4_minusminus=WP4_minusminus+WP4
-                                     if (.not.onlyharmonic) then
-                                        Vp=Vp_mm(i,j,k,l,list(ll),ii,jj,ss,&
-                                                 realqprime,realqdprime,realqtprime,eigenvect,&
-                                                 Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
-                                        Gamma_minusminus=Gamma_minusminus+hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
-                                     end if
-                                  end if
-                               end if
-                            end do
-                         end do
-                      end do
-                   ! end if
-                end if ! greater than jj
-             ! end do
+             qdprime=IJK(:,jj)
+             realqdprime=rq_all(:,jj)
+             qtprime=modulo(q-qprime-qdprime,ngrid)
+             ss=Index_N(qtprime(1),qtprime(2),qtprime(3))
+             if (ss.ge.jj) then
+             realqtprime=rq_all(:,ss)
+             do k=1,Nbands
+                edp(k)=energy(jj,k)
+             end do
+             do l=1,Nbands
+                etp(l)=energy(ss,l)
+             end do
+                do k=1,Nbands
+                   do l=1,Nbands
+                      sig_t(k,l)=-1.d0
+                      sig_use(k,l)=1.d0
+                      if ((edp(k).ne.0.d0).and.(etp(l).ne.0.d0)) then
+                         sigma=scalebroad*base_sigma(velocity(jj,k,:)-velocity(ss,l,:))
+                         sig_t(k,l)=sigma
+                         if (sigma.le.0.001) sigma=1/sqrt(Pi)
+                         sig_use(k,l)=sigma
+                      end if
+                   end do
+                end do
+             do j=1,Nbands
+                omegap=ep(j)
+                if (omegap.eq.0.d0) cycle
+                startbranch=1
+                if(jj==ii) startbranch=j
+                fBEprime=fbe_all(ii,j)
+                do k=startbranch,Nbands
+                   omegadp=edp(k)
+                   fBEdprime=fbe_all(jj,k)
+                   lstart=1
+                   if(ss==jj) lstart=k
+                   do l=lstart,Nbands
+                           omegatp=etp(l)
+                           dE=omega-omegap-omegadp-omegatp
+                           if (abs(dE).le.sig_t(k,l)) then
+                              sigma=sig_use(k,l)
+                              fBEtprime=fbe_all(ss,l)
+                              WP4=((1+fBEprime)*(1+fBEdprime)*(1+fBEtprime)-fBEprime*fBEdprime*fBEtprime)*&
+                                 exp(-dE**2/(sigma**2))/sigma/sqrt(Pi)/(omega*omegap*omegadp*omegatp)
+                              if(omegap.le.1.25 .or. omegadp.le.1.25 .or.omegatp.le.1.25) WP4=0
+                              WP4_minusminus=WP4_minusminus+WP4
+                              if (.not.onlyharmonic .and. WP4.ne.0.d0) then
+#ifdef USE_RUST_VP
+                                 nbuf=nbuf+1
+                                 jkl_buf(1,nbuf)=j; jkl_buf(2,nbuf)=k; jkl_buf(3,nbuf)=l
+                                 qqq_buf(1,nbuf)=ii; qqq_buf(2,nbuf)=jj; qqq_buf(3,nbuf)=ss
+                                 rqp_buf(:,nbuf)=realqprime; rqd_buf(:,nbuf)=realqdprime; rqt_buf(:,nbuf)=realqtprime
+                                 wp4c_buf(nbuf)=hbarp*hbarp*pi/8.d0*WP4
+                                 if (nbuf.eq.VPB) then
+                                    call flush_vp4_batch(2,nbuf,i,list(ll),jkl_buf,qqq_buf,rqp_buf,rqd_buf,&
+               rqt_buf,wp4c_buf,eigenvect,Gamma_minusminus)
+                                    nbuf=0
+                                 end if
+#else
+                                 Vp=Vp_mm(i,j,k,l,list(ll),ii,jj,ss,realqprime,realqdprime,realqtprime,eigenvect,&
+                                          Ntri,Phi,R_j,R_k,R_l,Index_i,Index_j,Index_k,Index_l)
+                                 Gamma_minusminus=Gamma_minusminus+hbarp*hbarp*pi/8.d0*WP4*abs(Vp)**2
+#endif
+                              end if
+                           end if
+                   end do
+                end do
+             end do
+             end if
           end do
        end do
+#ifdef USE_RUST_VP
+       if (nbuf.gt.0) then
+          call flush_vp4_batch(2,nbuf,i,list(ll),jkl_buf,qqq_buf,rqp_buf,rqd_buf,&
+               rqt_buf,wp4c_buf,eigenvect,Gamma_minusminus)
+       end if
+#endif
        WP4_minusminus=WP4_minusminus/nptk/nptk
      end if
-     
-     ! converting to THz
      Gamma_minusminus=Gamma_minusminus*3.37617087*1.d9/nptk/nptk
-   
-      end subroutine
+   end subroutine RTA_minusminus
 
 
    subroutine RTA_plusplus_driver_GPU_using_Ind(energy,velocity,eigenvect,Nlist,List, &
@@ -4954,6 +5296,7 @@ module processes
      real(kind=8) :: fBEprime,fBEdprime,fBEtprime
      real(kind=8) :: omega,omegap,omegadp,omegatp
      real(kind=8) :: realq(3),realqprime(3),realqdprime(3),realqtprime(3)
+    real(kind=8) :: rq_all(3,nptk)
      real(kind=8) :: WP4
      complex(kind=8) :: Vp
  
@@ -4973,6 +5316,9 @@ module processes
            end do
         end do
      end do
+     do kk=1,nptk
+        rq_all(:,kk)=matmul(rlattvec,IJK(:,kk)/dble(ngrid))
+     end do
      i=modulo(mm-1,Nbands)+1
      ll=int((mm-1)/Nbands)+1
      q=IJK(:,list(ll))
@@ -4991,7 +5337,8 @@ module processes
  
        call random_seed()
        call random_number(rand_matrix)
-       iter=0
+       ! Fix off-by-one OOB: iter from 1..N indexes rand_matrix(1..5N) exactly N times.
+          iter=1
        do while (iter<=num_sample_process_4ph)
           matrix_iter = (iter-1)*5
           ii=1+FLOOR(INT(nptk+1-1)*rand_matrix(matrix_iter+1)) ! phonon2 momentum [1:nptk]
@@ -5002,14 +5349,14 @@ module processes
           k=1+FLOOR(INT(Nbands+1-1)*rand_matrix(matrix_iter+4)) ! phonon3 branch [startbranch:Nband]
  
           qprime=IJK(:,ii)
-          realqprime=matmul(rlattvec,qprime/dble(ngrid))
+          realqprime=rq_all(:,ii)
  
           qdprime=IJK(:,jj)
-          realqdprime=matmul(rlattvec,qdprime/dble(ngrid))
+          realqdprime=rq_all(:,jj)
  
           qtprime=modulo(q+qprime+qdprime,ngrid)
-          realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
           ss=Index_N(qtprime(1),qtprime(2),qtprime(3)) ! phonon4 momentum [1:nptk]
+          realqtprime=rq_all(:,ss)
           l=1+FLOOR(INT(Nbands+1-1)*rand_matrix(matrix_iter+5)) ! phonon4 branch [1:Nband]
           ! ----------- end sampling method add -----------
           if (jj>=ii .AND. k>=startbranch) then ! make sure that the phonon3 is in [ii:nptk], phonon3 branch is in [startbranch:Nband]
@@ -5073,6 +5420,7 @@ module processes
      real(kind=8) :: fBEprime,fBEdprime,fBEtprime
      real(kind=8) :: omega,omegap,omegadp,omegatp
      real(kind=8) :: realq(3),realqprime(3),realqdprime(3),realqtprime(3)
+    real(kind=8) :: rq_all(3,nptk)
      real(kind=8) :: WP4
      complex(kind=8) :: Vp
  
@@ -5092,6 +5440,9 @@ module processes
            end do
         end do
      end do
+     do kk=1,nptk
+        rq_all(:,kk)=matmul(rlattvec,IJK(:,kk)/dble(ngrid))
+     end do
      i=modulo(mm-1,Nbands)+1
      ll=int((mm-1)/Nbands)+1
      q=IJK(:,list(ll))
@@ -5110,7 +5461,8 @@ module processes
  
        call random_seed()
        call random_number(rand_matrix)
-       iter=0
+       ! Fix off-by-one OOB: iter from 1..N indexes rand_matrix(1..5N) exactly N times.
+          iter=1
        do while (iter<=num_sample_process_4ph)
           matrix_iter = (iter-1)*5
           ii=1+FLOOR(INT(nptk+1-1)*rand_matrix(matrix_iter+1)) ! phonon2 momentum [1:nptk]
@@ -5119,12 +5471,12 @@ module processes
           k=1+FLOOR(INT(Nbands+1-1)*rand_matrix(matrix_iter+4)) ! phonon3 branch [1:Nband]
  
           qprime=IJK(:,ii)
-          realqprime=matmul(rlattvec,qprime/dble(ngrid))
+          realqprime=rq_all(:,ii)
           qdprime=IJK(:,jj)
-          realqdprime=matmul(rlattvec,qdprime/dble(ngrid))
+          realqdprime=rq_all(:,jj)
           qtprime=modulo(q+qprime-qdprime,ngrid)
           ss=Index_N(qtprime(1),qtprime(2),qtprime(3)) ! phonon4 momentum [1:nptk]
-          realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
+          realqtprime=rq_all(:,ss)
           ! ----------- end sampling method add -----------
           startbranch=1
           if(ss==jj) startbranch=k
@@ -5194,6 +5546,7 @@ module processes
      real(kind=8) :: fBEprime,fBEdprime,fBEtprime
      real(kind=8) :: omega,omegap,omegadp,omegatp
      real(kind=8) :: realq(3),realqprime(3),realqdprime(3),realqtprime(3)
+    real(kind=8) :: rq_all(3,nptk)
      real(kind=8) :: WP4
      complex(kind=8) :: Vp
  
@@ -5213,6 +5566,9 @@ module processes
            end do
         end do
      end do
+     do kk=1,nptk
+        rq_all(:,kk)=matmul(rlattvec,IJK(:,kk)/dble(ngrid))
+     end do
      i=modulo(mm-1,Nbands)+1
      ll=int((mm-1)/Nbands)+1
      q=IJK(:,list(ll))
@@ -5231,7 +5587,8 @@ module processes
  
        call random_seed()
        call random_number(rand_matrix)
-       iter=0
+       ! Fix off-by-one OOB: iter from 1..N indexes rand_matrix(1..5N) exactly N times.
+          iter=1
        do while (iter<=num_sample_process_4ph)
           matrix_iter = (iter-1)*5
           ii=1+FLOOR(INT(nptk+1-1)*rand_matrix(matrix_iter+1)) ! phonon2 momentum [1:nptk]
@@ -5242,12 +5599,12 @@ module processes
           k=1+FLOOR(INT(Nbands+1-1)*rand_matrix(matrix_iter+4)) ! phonon3 branch [startbranch1:Nband]
  
           qprime=IJK(:,ii)
-          realqprime=matmul(rlattvec,qprime/dble(ngrid))
+          realqprime=rq_all(:,ii)
           qdprime=IJK(:,jj)
-          realqdprime=matmul(rlattvec,qdprime/dble(ngrid))
+          realqdprime=rq_all(:,jj)
           qtprime=modulo(q-qprime-qdprime,ngrid)
-          realqtprime=matmul(rlattvec,qtprime/dble(ngrid))
           ss=Index_N(qtprime(1),qtprime(2),qtprime(3)) ! phonon4 momentum [jj:nptk]
+          realqtprime=rq_all(:,ss)
           startbranch2=1
           if(ss==jj) startbranch2=k
           l=1+FLOOR(INT(Nbands+1-1)*rand_matrix(matrix_iter+5)) ! phonon4 branch [startbranch2:Nband]

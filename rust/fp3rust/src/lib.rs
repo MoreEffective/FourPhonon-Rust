@@ -22,6 +22,8 @@
 //! the complex outer product `a (x) b (x) c`, written with independent
 //! accumulators so that LLVM can emit SIMD instructions.
 
+mod vp4;
+
 use std::cell::RefCell;
 use std::os::raw::c_int;
 
@@ -70,7 +72,7 @@ fn cmul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
 }
 
 #[inline]
-fn find_or_push(list: &mut Vec<[f64; 3]>, v: [f64; 3]) -> u32 {
+pub(crate) fn find_or_push(list: &mut Vec<[f64; 3]>, v: [f64; 3]) -> u32 {
     // Lattice vectors coming from `matmul(lattvec, n)` can differ in the last
     // few bits for symmetry-equivalent copies (e.g. when lfactor rescaling is
     // applied).  Group them with a tight relative tolerance so that the

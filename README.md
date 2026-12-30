@@ -2,13 +2,15 @@
 
 `FourPhonon-Rust` is a modified version of the original
 [`FourPhonon`](https://github.com/FourPhonon/FourPhonon) package (upstream
-`main`, commit `5b814b3`, v1.3).  It keeps the complete physics, input/output
-formats and workflow of `FourPhonon` unchanged, and replaces only the
-computationally dominant three-phonon matrix-element kernels (`Vp_plus` /
-`Vp_minus`) with an optimized Rust implementation that is called from the
-Fortran code through `iso_c_binding`.  All credit for the original
-`FourPhonon` and `ShengBTE` codes belongs to their authors (see below).  This
-fork is distributed under the same GPL-3.0 license as the original package.
+`main`, commit `5b814b3`, v1.3).  It keeps the physics, input/output formats
+and workflow of `FourPhonon`, and accelerates the three-phonon matrix-element
+kernels (`Vp_plus` / `Vp_minus`) and the four-phonon matrix-element kernels
+(`Vp_pp` / `Vp_pm` / `Vp_mm`) with Rust through `iso_c_binding`, together with
+exact-loop optimizations of the four-phonon enumeration, RTA and iterative
+routines and a fix for an out-of-bounds random-array access in the sampling
+routines.  All credit for the original `FourPhonon` and `ShengBTE` codes
+belongs to their authors (see below).  This fork is distributed under the same
+GPL-3.0 license as the original package.
 
 ## What has been improved
 
@@ -92,17 +94,126 @@ by 0.031%.  Detailed validation notes are in [`rust/README.md`](rust/README.md).
 complete output directory of the `Example-Si-sampling` case produced with
 this build is included in `Example-Si-sampling/rust-output/` as a reference.
 
-### 4. Scope and limitations
+### 4. Four-phonon acceleration (`Vp_pp` / `Vp_pm` / `Vp_mm` and loops)
 
-* Only the three-phonon matrix elements are accelerated.  Four-phonon
-  scattering, the iterative solver, preprocessing (spectrum, velocities,
-  isotopes, Grüneisen) and all file formats are unchanged.
-* Floating-point summation order differs slightly because of aggregation and
-  vectorization; individual matrix elements agree to ~1e-13 relative.
-* No fixed random seed was added: four-phonon sampling remains statistically
-  reproducible only, exactly as in the original code.
+1. **Rust four-phonon matrix elements (`rust/fp3rust/src/vp4.rs`)**
+   * `fp4_init` deduplicates the lattice vectors `R_s`, `R_t`, `R_u` and groups
+     the fourth-order IFC blocks by atom quadruple `g` (`natoms^4` groups),
+     absorbing `1/sqrt(m_i m_j m_k m_l)` into pre-summed 81-component real
+     tensors (padded to 84 for SIMD).  For `Example-Si` (`Ntri_4fc = 1522`,
+     `natoms = 2`) there are only **13** distinct lattice vectors along each
+     axis, so each process evaluates `3 x 13 = 39` phases (`sin/cos`) instead of
+     `3 x 1522 = 4566`.
+   * `fp4_vp` evaluates a single process (`~10x` faster than Fortran).
+     `fp4_vp_batch` evaluates up to 16 processes at once, building the complex
+     outer product `a (x) b (x) c (x) d` once per atom quadruple and reusing it
+     in L1 cache across all combos of that group, with AVX2+FMA, AVX and scalar
+     fallback dispatched at runtime.
+   * Fortran wrapper functions `rust_vp4` / `rust_vp4_batch` live in
+     `Src/rust_vp.f90`.  `Vp_pp` / `Vp_pm` / `Vp_mm` call `rust_vp4` under
+     `#ifdef USE_RUST_VP` (original Fortran kept under `#else`), which also
+     accelerates `RTA_*_sample`.  `ShengBTE.f90` builds the context via
+     `rust_vp4_init` right after `read4fc`.
+   * Kernel benchmark (`rust/test/test_vp4.f90`, `Example-Si` `FORCE_CONSTANTS_4TH`
+     with `Ntri_4fc = 1522`, Xeon E5-2697 v2 **AVX only, no FMA**):
 
-### 5. Requirements and build
+     | Check | Result |
+     |---|---|
+     | Single `fp4_vp` vs Fortran max abs error (`pp`/`pm`/`mm`) | `3.8e-15` / `2.2e-15` / `2.2e-15` |
+     | Single `fp4_vp` time | `~90–96 us` per process (vs `~0.92–0.94 ms` Fortran, `~10x`) |
+     | Batch `fp4_vp_batch` time | `~42–45 us` per process (**`~21–22x`** vs Fortran) |
+     | Batch vs single max abs difference | `~1.5e-15` (including partial batches) |
+
+2. **Exact-loop optimizations in `Src/processes.f90`** (active in both Fortran
+   and Rust builds unless noted):
+   * `Ind_plusplus` / `Ind_plusminus` / `Ind_minusminus` previously looped over
+     all `ss = 1..nptk` (an `O(nptk^3)` search with three `matmul` per `(ii,jj,ss)`
+     before testing momentum conservation).  Momentum conservation fixes `ss`
+     uniquely, so it is now computed directly (`O(nptk^2)`), **producing the
+     exact same output arrays in the exact same element order**.  This mainly
+     affects `four_phonon_iteration = .true.` and 4ph matrix building.
+   * `NP_plusplus` / `NP_plusminus` / `NP_minusminus` (exact phase-space
+     enumeration): `sigma` depends only on `(k,l)` (never on `j`), so it is now
+     computed once per `(ii,jj)` pair instead of inside the `j` loop, with
+     branch conditions and energies hoisted.  Loop order and summation order
+     are unchanged: tested modes gave **bit-identical `N` and `P`** (`dN = 0`,
+     `P` difference `0.0`) with a **`2.6–3.7x` single-core speedup**.
+   * `RTA_plusplus` / `RTA_plusminus` / `RTA_minusminus` and `Ind_*`:
+     Cartesian q vectors (`rq_all`) and Bose-Einstein occupations (`fbe_all`)
+     are precomputed once per call instead of `matmul`/`exp` in the inner
+     loops; matrix elements `Vp` are skipped whenever `WP4 == 0` (including the
+     `omega <= 1.25` low-frequency cutoff), which contributes exactly `0` to
+     `Gamma`.  In `RTA_*` under `USE_RUST_VP`, nonzero-`WP4` processes are
+     buffered (`1024` per batch) and evaluated with `rust_vp4_batch`; `Gamma`
+     and `WP4` are still summed in discovery order.  In small-grid end-to-end
+     comparisons against original Fortran `Ind_*`/`RTA_*`, `Ind` process
+     indices and all `WP4` matched exactly and `Gamma` agreed to `~1e-15`.
+     On the full `16^3` Si grid (`nptk = 4096`, real spectrum, eigenvectors and
+     `FORCE_CONSTANTS_4TH`, tested with a narrow `scalebroad = 0.0004` so the
+     original Fortran reference finishes in minutes), all 12 `(mode, channel)`
+     pairs had **`WP4` relative difference `0.0`** and **`Gamma` relative
+     difference `0` to `7e-15`** (several bit-identical).
+   * Bug fix in all six `*_sample` routines (`NP_*_sample`, `RTA_*_sample`):
+     the original loop `iter = 0; do while (iter <= num_sample)` ran `N+1`
+     times and read `rand_matrix(-4:0)` on the first iteration and
+     `rand_matrix(5N+1:5N+5)` past the end on the last.  It now starts at
+     `iter = 1` (`1..N`, indices `1..5N`).  Verified with gfortran
+     `-fcheck=bounds`: the original aborts with `Index '-4' ... below lower
+     bound of 1`; the fixed code runs cleanly.  This removes garbage draws
+     from Monte-Carlo averages (small statistical changes only).
+
+### 5. Important note on `Example-Si` (full 4ph enumeration)
+
+`Example-Si/input/CONTROL` uses a `16 x 16 x 16` grid with `four_phonon=.true.`
+and default `num_sample_process_4ph* = -1` (**no sampling**).  The exact number
+of energy-conserving four-phonon processes per irreducible mode is in the tens
+of millions (e.g. `+-` alone is about `6.5e7`–`7.7e7` processes per mode), giving
+`Ntotal_plusplus = 6.15e9`, `Ntotal_plusminus = 6.74e10`,
+`Ntotal_minusminus = 2.49e9` — about **7.62e10 allowed 4ph processes in total**.
+Evaluating `7.62e10` four-phonon matrix elements (~0.93 ms each in the original
+Fortran kernel) costs about `7.1e7` core-seconds, i.e. **~820 core-days**
+(~26 days wall time on 32 cores before counting scan and `exp` overhead), which
+is why an unmodified run appears to
+stall at `Start calculating 4ph processes on CPU, RTA solver` even after 3ph
+acceleration.  This is intrinsic to full enumeration on `16^3`–`32^3` grids,
+not a remaining small hotspot.
+
+* The default `CONTROL` and physics settings are left unchanged in this repo.
+* With the Rust 4ph batch kernel (`~21x` faster on the AVX-only test CPU, and
+  expected faster on AVX2+FMA CPUs) and the loop optimizations above, exact
+  full-enumeration RTA becomes much faster, but still requires a substantial
+  multi-core budget on `Example-Si`.
+* For routine `Example-Si` / `32^3` calculations, use FourPhonon's built-in
+  sampling (as in `Example-Si-sampling`, with `four_phonon_iteration=.false.`):
+
+  ```fortran
+  &parameters
+      T=300
+      scalebroad=1
+      num_sample_process_4ph_phase_space = 100000
+      num_sample_process_4ph = 100000
+  &end
+  ```
+
+  Sampling RTA uses `Vp_pp`/`Vp_pm`/`Vp_mm` (now Rust-backed under
+  `USE_RUST_VP`) and the precomputed Cartesian vectors, so it also gets faster.
+
+### 6. Scope and limitations
+
+* Accelerated: 3ph `Vp_plus`/`Vp_minus` (single + batch) and 4ph
+  `Vp_pp`/`Vp_pm`/`Vp_mm` (single + batch), 4ph enumeration/RTA/Ind loops and
+  sampling indexing.  The BTE iterative solver (`iterations.f90`),
+  preprocessing (spectrum, velocities, isotopes, Grüneisen) and file formats
+  are unchanged.
+* Floating-point summation order changes slightly where aggregation or
+  parallel batching is used; individual matrix elements agree to ~1e-13
+  relative (absolute differences at the `1e-15` level for Si).  The optimized
+  exact `NP_*` loops preserve `N` and `P` bit-for-bit on tested modes.
+* Four-phonon sampling uses unseeded `random_seed()` as in upstream code:
+  results are statistically reproducible only.  Fixing the `iter` off-by-one
+  changes random-stream consumption relative to buggy upstream runs.
+
+### 7. Build and tests
 
 A Rust toolchain (`cargo` / `rustc`, edition 2021) must be available when
 building `ShengBTE_cpu`.  The crate has no external dependencies.
@@ -111,6 +222,15 @@ building `ShengBTE_cpu`.  The crate has no external dependencies.
 cd Src
 make clean
 make            # builds ../ShengBTE_cpu (including the Rust static library)
+```
+
+Standalone four-phonon matrix-element kernel check and benchmark (from `Src/`):
+
+```bash
+gfortran -O2 -ffree-line-length-none -c rust_vp.f90 -J /tmp -o /tmp/rust_vp.o
+gfortran -O2 -ffree-line-length-none ../rust/test/test_vp4.f90 /tmp/rust_vp.o \
+    ../rust/fp3rust/target/release/libfp3rust.a -lpthread -ldl -lm -o /tmp/test_vp4
+/tmp/test_vp4 ../../Example-Si/input/FORCE_CONSTANTS_4TH
 ```
 
 If `cargo` is not available on the build host, either pre-build
