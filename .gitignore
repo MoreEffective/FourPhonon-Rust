@@ -4,3 +4,6 @@ Src/*.mod
 ShengBTE_cpu
 ShengBTE_gpu
 rust/fp3rust/target/
+
+# macOS metadata
+.DS_Store
